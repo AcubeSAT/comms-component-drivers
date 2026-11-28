@@ -170,7 +170,7 @@ etl::expected<uint16_t, Error> ac7z020::Transaction(RequestCode request, etl::sp
     }
 
     auto requestLength = buildRequest(request, requestPayload, txBuffer, crc);
-    if (!requestLength) {
+    if (requestLength == 0) {
         return etl::unexpected(requestLength.error());
     }
 
