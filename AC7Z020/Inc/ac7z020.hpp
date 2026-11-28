@@ -1,0 +1,95 @@
+#pragma once
+
+#include "ac7z020definitions.hpp"
+#include "stm32h7xx_hal.h"
+#include "etl/delegate.h"
+#include "etl/expected.h"
+#include "etl/optional.h"
+#include "etl/span.h"
+#include <cstdint>
+
+namespace AC7Z020 {
+
+using CrcFunction = etl::delegate<uint32_t(etl::span<const uint8_t>)>;
+using InterruptStatusHandler = etl::delegate<void(InterruptStatus)>;
+
+
+class ac7z020 {
+public:
+    etl::expected<void, Error> Initialize(SPI_HandleTypeDef* spiHandle, CrcFunction crcFunction, InterruptStatusHandler handler);
+
+    void setInterruptStatusHandler(InterruptStatusHandler handler) {
+        interruptStatusHandler = handler;
+    }
+
+    /** ----------------
+     * Public API: one function per RequestCode
+     * ----------------
+     */
+
+    etl::expected<void, Error> nop(); /* Sends a side-effect-free NOP to fetch the 4-byte header (InterruptStatus + FrameLength). */
+    etl::expected<uint16_t, Error> stringLoopback(etl::span<const uint8_t> txData, etl::span<uint8_t> rxData);
+    etl::expected<void, Error> sendUhfTxFrame(etl::span<const uint8_t> frame);
+    etl::expected<void, Error> sendSbandTxFrame(etl::span<const uint8_t> frame);
+    etl::expected<uint16_t, Error> getUhfRxFrame(etl::span<uint8_t> destination);
+    etl::expected<uint16_t, Error> getTotalUhfTxCodewordsTransmitted(etl::span<uint8_t> destination);
+    etl::expected<uint16_t, Error> getTotalSbandTxCodewordsTransmitted(etl::span<uint8_t> destination);
+    etl::expected<uint16_t, Error> getTotalUhfRxPreamblesDetected(etl::span<uint8_t> destination);
+    etl::expected<uint16_t, Error> getTotalUhfRxCodewordsDetected(etl::span<uint8_t> destination);
+    etl::expected<uint16_t, Error> getTotalValidUhfRxCodewords(etl::span<uint8_t> destination);
+    etl::expected<uint16_t, Error> getPlTemperature(etl::span<uint8_t> destination);
+    etl::expected<uint16_t, Error> getOperatingMode(etl::span<uint8_t> destination);
+    etl::expected<uint16_t, Error> getHousekeepingParameters(etl::span<uint8_t> destination);
+    etl::expected<uint16_t, Error> getAllParameters(etl::span<uint8_t> destination);
+    etl::expected<void, Error> resetUhfTxChain();
+    etl::expected<void, Error> resetSbandTxChain();
+    etl::expected<void, Error> resetUhfRxChain();
+    etl::expected<void, Error> resetPl();
+    etl::expected<void, Error> switchOperatingMode(etl::span<const uint8_t> modeData);
+
+    /** ----------------
+     * Protocol & transaction helpers
+     * ----------------
+     */
+    const RequestInfo* findRequestInfo(RequestCode request) const;
+    etl::expected<uint16_t, Error> buildRequest(RequestCode request, etl::span<const uint8_t> txPayload, etl::span<uint8_t> tx, const CrcFunction& crcFn);
+
+    etl::expected<uint16_t, Error> Transaction(RequestCode request, etl::span<const uint8_t> requestPayload, etl::span<uint8_t> responsePayload);
+
+    etl::optional<InterruptStatus> decodeInterruptStatus(uint8_t code, uint8_t magic) const;
+
+    etl::expected<void, Error> transferDMA(const uint8_t* tx, uint8_t* rx, uint16_t numBytes);
+
+    etl::expected<void, Error> transferPolling(const uint8_t* tx, uint8_t* rx, uint16_t numBytes);
+
+    /**
+     * Checks a response of the form [error code][payload][crc32].
+     * Detects the "invalid CRC" / "invalid request" markers, the CRC and the error code.
+     */
+    etl::expected<void, Error> validateResponse(etl::span<const uint8_t> response, const CrcFunction& crcFn) const;
+
+
+    static constexpr uint16_t responseOffset(uint16_t requestLength) {
+        return requestLength + ProcessingDelayBytes;
+    }
+
+    static constexpr uint16_t totalLength(uint16_t requestLength, uint16_t responsePayloadLength) {
+        return responseOffset(requestLength) + ErrorCodeLength + responsePayloadLength + CrcLength;
+    }
+
+private:
+    etl::expected<void, Error> voidTransaction(RequestCode request, etl::span<const uint8_t> requestPayload = {});
+
+    SPI_HandleTypeDef* hspi = nullptr;
+    CrcFunction crc;
+    InterruptStatusHandler interruptStatusHandler;
+
+    static constexpr uint32_t PollingTimeoutMs = 10;
+    static constexpr uint32_t DmaTimeoutMs = 20;   // TODO: MaxTransactionLength * 8 / SPI speed and also with a margin
+
+    /// The driver's own buffers: contiguous for the CRC and SPI transfers.
+    etl::array<uint8_t, MaxTransactionLength> txBuffer{};
+    etl::array<uint8_t, MaxTransactionLength> rxBuffer{};
+};
+
+} // namespace AC7Z020
