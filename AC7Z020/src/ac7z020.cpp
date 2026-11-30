@@ -65,7 +65,7 @@ etl::expected<void, Error> ac7z020::Initialize(SPI_HandleTypeDef* spiHandle, Crc
     return {};
 }
 
-const RequestInfo* ac7z020::findRequestInfo(RequestCode request) const {
+constexpr RequestInfo* ac7z020::findRequestInfo(RequestCode request) const {
     for (const auto& info : RequestTable) {
         if (info.code == request) {
             return &info;
@@ -104,8 +104,12 @@ etl::optional<InterruptStatus> ac7z020::decodeInterruptStatus(uint8_t code, uint
 
 etl::expected<void, Error> ac7z020::validateResponse(etl::span<const uint8_t> response, const CrcFunction& crcFn) const {
 
-    if (!crcFn.is_valid() || response.size() < ErrorCodeLength + CrcLength) {
+    if (!crcFn.is_valid()) {
         return etl::unexpected(Error::INVALID_ARGUMENT);
+    }
+
+    if (response.size() < ErrorCodeLength + CrcLength) {
+        return etl::unexpected(Error::INVALID_RESPONSE_SIZE);
     }
 
     if (allBytesEqual(response, InvalidCrcMarker)) {
@@ -115,14 +119,15 @@ etl::expected<void, Error> ac7z020::validateResponse(etl::span<const uint8_t> re
         return etl::unexpected(Error::FPGA_INVALID_REQUEST);
     }
 
-    const auto covered = response.first(response.size() - CrcLength);
-    const auto received = readU32(response.last(CrcLength));
-    if (crcFn(covered) != received) {
+    const auto coveredCRC = response.first(response.size() - CrcLength);
+    const auto receivedCRC = readU32(response.last(CrcLength));
+
+    if (crcFn(covered) != receivedCRC) {
         return etl::unexpected(Error::RESPONSE_CRC_MISMATCH);
     }
 
     if (response[0] != ErrorCodeOk) {
-        return etl::unexpected(Error::FPGA_ERROR);
+        return etl::unexpected(Error::FPGA_WRONG_ERRORCODE);
     }
 
     return {};
@@ -166,7 +171,7 @@ etl::expected<uint16_t, Error> ac7z020::Transaction(RequestCode request, etl::sp
 
     const RequestInfo* info = findRequestInfo(request);
     if (info == nullptr || requestPayload.size() != info->requestPayloadLength) {
-        return etl::unexpected(Error::INVALID_ARGUMENT);
+        return etl::unexpected(Error::INVALID_REQUEST);
     }
 
     auto requestLength = buildRequest(request, requestPayload, txBuffer, crc);
@@ -195,12 +200,12 @@ etl::expected<uint16_t, Error> ac7z020::Transaction(RequestCode request, etl::sp
         responseLength = frameLength;
     }
     if (responsePayload.size() < responseLength) {
-        return etl::unexpected(Error::INVALID_ARGUMENT);
+        return etl::unexpected(Error::INVALID_RESPONSE);
     }
 
     const uint16_t total = totalLength(*requestLength, responseLength);
     if (total > MaxTransactionLength) {
-        return etl::unexpected(Error::INVALID_ARGUMENT);
+        return etl::unexpected(Error::INVALID_REQUEST_OR_RESPONSE);
     }
 
     const uint16_t remainingBytes = static_cast<uint16_t>(total - HeaderPhaseLength);

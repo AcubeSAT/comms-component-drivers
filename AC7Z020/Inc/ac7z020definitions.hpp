@@ -8,15 +8,19 @@ namespace AC7Z020 {
 
     enum class Error : uint8_t {
         NOT_INITIALIZED,                  /* initialize() was not called */
-        INVALID_ARGUMENT,                 /* wrong buffer size or unknown request code */
+        INVALID_ARGUMENT,
+        INVALID_REQUEST,
+        INVALID_RESPONSE,
+        INVALID_REQUEST_OR_RESPONSE,
         SPI_TRANSFER_FAILED_DMA,
         SPI_TRANSFER_FAILED_POLLING,      /* HAL returned an error */
         SPI_DMA_TIMEOUT,                  /* DMA did not finish in time */
         INVALID_FRAME_LENGTH,             /* the Frame Length header is 0 or too big */
+        INVALID_RESPONSE_SIZE,
         FPGA_INVALID_CRC,                 /* the FPGA says our request CRC was wrong */
         FPGA_INVALID_REQUEST,             /* the FPGA does not know this request code */
         RESPONSE_CRC_MISMATCH,            /* our check of the FPGA's response failed */
-        FPGA_ERROR,                       /* the FPGA answered with a non-zero error code */
+        FPGA_WRONG_ERRORCODE,             /* the FPGA answered with a non-zero error code */
     };
 
     enum class RequestCode : uint8_t {
