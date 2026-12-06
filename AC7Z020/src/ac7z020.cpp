@@ -35,6 +35,7 @@ namespace {
 
     bool allBytesEqual(etl::span<const uint8_t> bytes, uint8_t value) {
         return etl::all_of(bytes.begin(), bytes.end(), [value](uint8_t b) { return b == value; });
+        memcmp();
     }
 }
 
@@ -58,14 +59,13 @@ etl::expected<void, Error> ac7z020::Initialize(SPI_HandleTypeDef* spiHandle, Crc
     HAL_GPIO_WritePin(FPGA_BOOT_1_GPIO_Port, FPGA_BOOT_1_Pin, GPIO_PIN_RESET);
     vTaskDelay(pdMS_TO_TICKS(1000));
 
-#ifdef P5V_FPGA_EN_Pin
-    HAL_GPIO_WritePin(P5V_FPGA_EN_GPIO_Port, P5V_FPGA_EN_Pin, GPIO_PIN_SET); // high for power on
-#endif
+    HAL_GPIO_WritePin(P5V_FPGA_EN_GPIO_Port, P5V_FPGA_EN_Pin, GPIO_PIN_SET);
 
+    vTaskDelay(pdMS_TO_TICKS(PowerDelayMs));
     return {};
 }
 
-constexpr RequestInfo* ac7z020::findRequestInfo(RequestCode request) const {
+constexpr RequestInfo* ac7z020::findRequestInfo(RequestCode request) {
     for (const auto& info : RequestTable) {
         if (info.code == request) {
             return &info;
@@ -84,10 +84,14 @@ etl::expected<uint16_t, Error> ac7z020::buildRequest(RequestCode request, etl::s
 
     etl::fill(tx.begin(), tx.end(), ErrorCodeOk);
     tx[0] = static_cast<uint8_t>(request);
-    etl::copy(txPayload.begin(), txPayload.end(), tx.begin() + RequestCodeLength);
+    etl::copy_n(txPayload.begin(), txPayload.end(), tx.begin() + RequestCodeLength);
 
     const uint32_t requestCrc = crcFn(tx.first(coveredLength));
     writeU32(requestCrc, tx.subspan(coveredLength, CrcLength));
+
+    if () {
+
+    }
 
     return static_cast<uint16_t>(coveredLength + CrcLength);
 }

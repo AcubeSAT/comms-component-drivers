@@ -46,26 +46,24 @@ namespace AC7Z020 {
     };
 
     enum class InterruptStatus  : uint8_t {
-        NONE = 0x00,
-        RECEIVED_UHF_RX_CODEWORD_PREAMBLE = 0x01,
-        RECEIVED_UHF_RX_FRAME = 0x02,
+        NONE = 0x5A,
+        RECEIVED_UHF_RX_CODEWORD_PREAMBLE = 0xC3,
+        RECEIVED_UHF_RX_FRAME = 0x8B,
     };
 
-    struct InterruptStatusEntry {
-        InterruptStatus status;
-        uint8_t magic;
+    enum class CRCCodes : uint8_t {
+        ErrorCodeOk = 0x00,
+        InvalidCrcMarker = 0xE1,
+        InvalidRequestMarker = 0xE2,
     };
 
-    inline constexpr uint8_t InterruptStatusLength = 3;
-    inline constexpr uint8_t InterruptStatus_NONE_Magic = 0x5A;
-    inline constexpr uint8_t InterruptStatus_RECEIVED_UHF_RX_CODEWORD_PREAMBLE_Magic = 0xC3;
-    inline constexpr uint8_t InterruptStatus_RECEIVED_UHF_RX_FRAME_Magic = 0x8B;
+    /* The max hamming distance of 3 uint8_t numbers */
+    enum class InterruptMagic : uint8_t {
+        NONE = 0x00, /* 00000000 */
+        RECEIVED_UHF_RX_CODEWORD_PREAMBLE = 0x0F /* 00001111 */,
+        RECEIVED_UHF_RX_FRAME = 0xF0 /* 11110000 */,
+    };
 
-    inline constexpr etl::array<InterruptStatusEntry, InterruptStatusLength> InterruptStatusTable = {{
-        {InterruptStatus::NONE, InterruptStatus_NONE_Magic},
-        {InterruptStatus::RECEIVED_UHF_RX_CODEWORD_PREAMBLE, InterruptStatus_RECEIVED_UHF_RX_CODEWORD_PREAMBLE_Magic},
-        {InterruptStatus::RECEIVED_UHF_RX_FRAME, InterruptStatus_RECEIVED_UHF_RX_FRAME_Magic}
-    }};
 
 
     /* ------------------------------------------------------------------
@@ -78,11 +76,8 @@ namespace AC7Z020 {
     inline constexpr uint16_t ProcessingDelayBytes = 2;   // TODO: measure on the EQM
     inline constexpr uint16_t ErrorCodeLength = 1;
     inline constexpr uint16_t DmaThresholdBytes = 32;  /* below this polling is faster than DMA */
-    inline constexpr uint8_t ErrorCodeOk = 0x00;
-    inline constexpr uint8_t InvalidCrcMarker = 0xE1;
-    inline constexpr uint8_t InvalidRequestMarker = 0xE2;
 
-    inline constexpr std::size_t RequestCodeCount = 19;
+    inline constexpr uint8_t RequestCodeCount = 19;
 
     struct RequestInfo {
         RequestCode code;

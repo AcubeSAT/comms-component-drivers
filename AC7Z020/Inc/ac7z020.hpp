@@ -18,9 +18,6 @@ class ac7z020 {
 public:
     etl::expected<void, Error> Initialize(SPI_HandleTypeDef* spiHandle, CrcFunction crcFunction, InterruptStatusHandler handler);
 
-    void setInterruptStatusHandler(InterruptStatusHandler handler) {
-        interruptStatusHandler = handler;
-    }
 
     /** ----------------
      * Public API: one function per RequestCode
@@ -28,32 +25,54 @@ public:
      */
 
     etl::expected<void, Error> nop(); /* Sends a side-effect-free NOP to fetch the 4-byte header (InterruptStatus + FrameLength). */
+
     etl::expected<uint16_t, Error> stringLoopback(etl::span<const uint8_t> txData, etl::span<uint8_t> rxData);
+
     etl::expected<void, Error> sendUhfTxFrame(etl::span<const uint8_t> frame);
+
     etl::expected<void, Error> sendSbandTxFrame(etl::span<const uint8_t> frame);
+
     etl::expected<uint16_t, Error> getUhfRxFrame(etl::span<uint8_t> destination);
+
     etl::expected<uint16_t, Error> getTotalUhfTxCodewordsTransmitted(etl::span<uint8_t> destination);
+
     etl::expected<uint16_t, Error> getTotalSbandTxCodewordsTransmitted(etl::span<uint8_t> destination);
+
     etl::expected<uint16_t, Error> getTotalUhfRxPreamblesDetected(etl::span<uint8_t> destination);
+
     etl::expected<uint16_t, Error> getTotalUhfRxCodewordsDetected(etl::span<uint8_t> destination);
+
     etl::expected<uint16_t, Error> getTotalValidUhfRxCodewords(etl::span<uint8_t> destination);
+
     etl::expected<uint16_t, Error> getPlTemperature(etl::span<uint8_t> destination);
+
     etl::expected<uint16_t, Error> getOperatingMode(etl::span<uint8_t> destination);
+
     etl::expected<uint16_t, Error> getHousekeepingParameters(etl::span<uint8_t> destination);
+
     etl::expected<uint16_t, Error> getAllParameters(etl::span<uint8_t> destination);
+
     etl::expected<void, Error> resetUhfTxChain();
+
     etl::expected<void, Error> resetSbandTxChain();
+
     etl::expected<void, Error> resetUhfRxChain();
+
     etl::expected<void, Error> resetPl();
+
     etl::expected<void, Error> switchOperatingMode(etl::span<const uint8_t> modeData);
 
     /** ----------------
      * Protocol & transaction helpers
      * ----------------
      */
+    /*Searchs through the RequestTableand to find request code so It can take the lengths of each Request/Resonse */
     const RequestInfo* findRequestInfo(RequestCode request) const;
-    etl::expected<uint16_t, Error> buildRequest(RequestCode request, etl::span<const uint8_t> txPayload, etl::span<uint8_t> tx, const CrcFunction& crcFn);
 
+    etl::expected<uint16_t, Error> buildRequest(RequestCode request, etl::span<const uint8_t> txPayload, etl::span<uint8_t> tx, const CrcFunction& crcFn);
+    /* The brain function of the driver
+     * calls builds requests,crc calculation, It sends and receivea spi transactions, calls the validateResponse  and returns the length of the response
+     */
     etl::expected<uint16_t, Error> Transaction(RequestCode request, etl::span<const uint8_t> requestPayload, etl::span<uint8_t> responsePayload);
 
     etl::optional<InterruptStatus> decodeInterruptStatus(uint8_t code, uint8_t magic) const;
@@ -69,14 +88,6 @@ public:
     etl::expected<void, Error> validateResponse(etl::span<const uint8_t> response, const CrcFunction& crcFn) const;
 
 
-    static constexpr uint16_t responseOffset(uint16_t requestLength) {
-        return requestLength + ProcessingDelayBytes;
-    }
-
-    static constexpr uint16_t totalLength(uint16_t requestLength, uint16_t responsePayloadLength) {
-        return responseOffset(requestLength) + ErrorCodeLength + responsePayloadLength + CrcLength;
-    }
-
 private:
     etl::expected<void, Error> voidTransaction(RequestCode request, etl::span<const uint8_t> requestPayload = {});
 
@@ -84,6 +95,14 @@ private:
     CrcFunction crc;
     InterruptStatusHandler interruptStatusHandler;
 
+    static constexpr uint16_t responseOffset(uint16_t requestLength) {
+        return requestLength + ProcessingDelayBytes;
+    }
+
+    static constexpr uint16_t totalLength(uint16_t requestLength, uint16_t responsePayloadLength) {
+        return responseOffset(requestLength) + ErrorCodeLength + responsePayloadLength + CrcLength;
+    }
+    static constexpr uint16_t PowerDelayMs = 500;
     static constexpr uint32_t PollingTimeoutMs = 10;
     static constexpr uint32_t DmaTimeoutMs = 20;   // TODO: MaxTransactionLength * 8 / SPI speed and also with a margin
 
