@@ -35,14 +35,41 @@ namespace {
 
     bool allBytesEqual(etl::span<const uint8_t> bytes, uint8_t value) {
         return etl::all_of(bytes.begin(), bytes.end(), [value](uint8_t b) { return b == value; });
-        memcmp();
     }
 }
 
 namespace AC7Z020 {
 
-etl::expected<void, Error> ac7z020::Initialize(SPI_HandleTypeDef* spiHandle, CrcFunction crcFunction, InterruptStatusHandler handler) {
-    if (spiHandle == nullptr || !crcFunction.is_valid()) {
+etl::expected<void,Error>ac7z020::configureBootPins(BootOption bootOption) {
+
+	GPIO_PinState boot0 = GPIO_PIN_RESET;
+    GPIO_PinState boot1 = GPIO_PIN_RESET;
+
+	    switch (bootOption) {
+        case AC7Z020::BootOption::JTAG:
+            boot1 = GPIO_PIN_RESET;
+            boot0 = GPIO_PIN_RESET;
+            break;
+        case AC7Z020::BootOption::NAND:
+            boot1 = GPIO_PIN_RESET;
+            boot0 = GPIO_PIN_SET;
+            break;
+        case AC7Z020::BootOption::QSPI:
+            boot1 = GPIO_PIN_SET;
+            boot0 = GPIO_PIN_RESET;
+            break;
+        case AC7Z020::BootOption::EMMC:
+            boot1 = GPIO_PIN_SET;
+            boot0 = GPIO_PIN_SET;
+            break;
+    }
+    HAL_GPIO_WritePin(FPGA_BOOT_0_GPIO_Port, FPGA_BOOT_0_Pin, boot0);
+    HAL_GPIO_WritePin(FPGA_BOOT_1_GPIO_Port, FPGA_BOOT_1_Pin, boot1);
+}
+
+
+etl::expected<void, Error> ac7z020::Initialize(SPI_HandleTypeDef* spiHandle, CrcFunction crcFunction, InterruptStatusHandler handler, AC7Z020::BootOption bootOption) {
+    if (spiHandle == nullptr || !crcFunction.is_valid() || handler == nullptr) {
         return etl::unexpected(Error::INVALID_ARGUMENT);
     }
 
@@ -52,12 +79,8 @@ etl::expected<void, Error> ac7z020::Initialize(SPI_HandleTypeDef* spiHandle, Crc
 
     HAL_GPIO_WritePin(FPGA_NSS_GPIO_Port, FPGA_NSS_Pin, GPIO_PIN_SET); // deselected
 
-    /* fpga power supply and boot
-     * Boot options: 00->JTAG, 01->NAND, 10->QSPI, 11->EMMC
-     */
-    HAL_GPIO_WritePin(FPGA_BOOT_0_GPIO_Port, FPGA_BOOT_0_Pin, GPIO_PIN_RESET);
-    HAL_GPIO_WritePin(FPGA_BOOT_1_GPIO_Port, FPGA_BOOT_1_Pin, GPIO_PIN_RESET);
-    vTaskDelay(pdMS_TO_TICKS(1000));
+	configureBootPins(bootOption);
+	vTaskDelay(pdMS_TO_TICKS(BootDelayMS));
 
     HAL_GPIO_WritePin(P5V_FPGA_EN_GPIO_Port, P5V_FPGA_EN_Pin, GPIO_PIN_SET);
 
@@ -65,45 +88,23 @@ etl::expected<void, Error> ac7z020::Initialize(SPI_HandleTypeDef* spiHandle, Crc
     return {};
 }
 
-constexpr RequestInfo* ac7z020::findRequestInfo(RequestCode request) {
-    for (const auto& info : RequestTable) {
-        if (info.code == request) {
-            return &info;
-        }
-    }
-    return nullptr;
-}
 
 etl::expected<uint16_t, Error> ac7z020::buildRequest(RequestCode request, etl::span<const uint8_t> txPayload, etl::span<uint8_t> tx, const CrcFunction& crcFn) {
 
     const size_t coveredLength = static_cast<size_t>(RequestCodeLength) + txPayload.size();
 
-    if (!crcFn.is_valid() || tx.size() < coveredLength + CrcLength) {
-        return etl::unexpected(Error::INVALID_ARGUMENT);
+    if (tx.size() < coveredLength + CrcLength) {
+        return etl::unexpected(Error::INVALID_BUFFER_SIZE);
     }
 
-    etl::fill(tx.begin(), tx.end(), ErrorCodeOk);
+    etl::fill(tx.begin(), tx.end(),DummyBytes);
     tx[0] = static_cast<uint8_t>(request);
     etl::copy_n(txPayload.begin(), txPayload.end(), tx.begin() + RequestCodeLength);
 
     const uint32_t requestCrc = crcFn(tx.first(coveredLength));
     writeU32(requestCrc, tx.subspan(coveredLength, CrcLength));
 
-    if () {
-
-    }
-
     return static_cast<uint16_t>(coveredLength + CrcLength);
-}
-
-etl::optional<InterruptStatus> ac7z020::decodeInterruptStatus(uint8_t code, uint8_t magic) const {
-
-    for (const auto& entry : InterruptStatusTable) {
-        if (static_cast<uint8_t>(entry.status) == code && entry.magic == magic) {
-            return entry.status;
-        }
-    }
-    return etl::nullopt;
 }
 
 etl::expected<void, Error> ac7z020::validateResponse(etl::span<const uint8_t> response, const CrcFunction& crcFn) const {
@@ -116,10 +117,10 @@ etl::expected<void, Error> ac7z020::validateResponse(etl::span<const uint8_t> re
         return etl::unexpected(Error::INVALID_RESPONSE_SIZE);
     }
 
-    if (allBytesEqual(response, InvalidCrcMarker)) {
+    if (allBytesEqual(response, static_cast<uint8_t>(ResponseCodes:: InvalidCrcMarker))) {
         return etl::unexpected(Error::FPGA_INVALID_CRC);
     }
-    if (allBytesEqual(response, InvalidRequestMarker)) {
+    if (allBytesEqual(response, static_cast<uint8_t>(ResponseCodes::InvalidRequestMarker))) {
         return etl::unexpected(Error::FPGA_INVALID_REQUEST);
     }
 
@@ -130,24 +131,29 @@ etl::expected<void, Error> ac7z020::validateResponse(etl::span<const uint8_t> re
         return etl::unexpected(Error::RESPONSE_CRC_MISMATCH);
     }
 
-    if (response[0] != ErrorCodeOk) {
+    if (response[0] != static_cast<uint8_t>(ResponseCodes::OK)){
         return etl::unexpected(Error::FPGA_WRONG_ERRORCODE);
     }
 
     return {};
 }
 
-etl::expected<void, Error> ac7z020::transferPolling(const uint8_t* tx, uint8_t* rx, uint16_t numBytes) {
-
-    if (HAL_SPI_TransmitReceive(hspi, tx, rx, numBytes, PollingTimeoutMs) != HAL_OK) {
+etl::expected<void, Error> ac7z020::transferPolling(etl::span<uint8_t> tx,etl::span<uint8_t> rx) {
+	if(tx.size() != rx.size()) {
+	return etl::unexpected(Error::INVALID_BUFFER_SIZE);
+	}
+    if (HAL_SPI_TransmitReceive(hspi, tx.data(), rx.data(, tx.size(), PollingTimeoutMs) != HAL_OK) {
         return etl::unexpected(Error::SPI_TRANSFER_FAILED_POLLING);
     }
     return {};
 }
 
-etl::expected<void, Error> ac7z020::transferDMA(const uint8_t* tx, uint8_t* rx, uint16_t numBytes) {
+etl::expected<void, Error> ac7z020::transferDMA(etl::span<uint8_t> tx,etl::span<uint8_t> rx) {
+	if(tx.size() != rx.size()) {
+	return etl::unexpected(Error::INVALID_BUFFER_SIZE);
+	}
 
-    if (HAL_SPI_TransmitReceive_DMA(hspi, tx, rx, numBytes) != HAL_OK) {
+    if (HAL_SPI_TransmitReceive_DMA(hspi, tx.data(), rx.data(), tx.size()) != HAL_OK) {
         return etl::unexpected(Error::SPI_TRANSFER_FAILED_DMA);
     }
 
@@ -173,7 +179,7 @@ etl::expected<uint16_t, Error> ac7z020::Transaction(RequestCode request, etl::sp
         return etl::unexpected(Error::NOT_INITIALIZED);
     }
 
-    const RequestInfo* info = findRequestInfo(request);
+    const RequestInfo* info = ac7z020::findRequestInfo(request);
     if (info == nullptr || requestPayload.size() != info->requestPayloadLength) {
         return etl::unexpected(Error::INVALID_REQUEST);
     }

@@ -1,182 +1,205 @@
 #pragma once
 
-#include <cstddef>
+#include "ac7z020definitions.hpp"
+#include "stm32h7xx_hal.h"
+#include "etl/delegate.h"
+#include "etl/expected.h"
+#include "etl/optional.h"
+#include "etl/span.h"
 #include <cstdint>
-#include <etl/array.h>
 
 namespace AC7Z020 {
 
-    enum class Error : uint8_t {
-        NOT_INITIALIZED,                  /* initialize() was not called */
-        INVALID_ARGUMENT,
-        INVALID_REQUEST,
-        INVALID_RESPONSE,
-        INVALID_REQUEST_OR_RESPONSE,
-        SPI_TRANSFER_FAILED_DMA,
-        SPI_TRANSFER_FAILED_POLLING,      /* HAL returned an error */
-        SPI_DMA_TIMEOUT,                  /* DMA did not finish in time */
-        INVALID_FRAME_LENGTH,             /* the Frame Length header is 0 or too big */
-        INVALID_RESPONSE_SIZE,
-        FPGA_INVALID_CRC,                 /* the FPGA says our request CRC was wrong */
-        FPGA_INVALID_REQUEST,             /* the FPGA does not know this request code */
-        RESPONSE_CRC_MISMATCH,            /* our check of the FPGA's response failed */
-        FPGA_WRONG_ERRORCODE,             /* the FPGA answered with a non-zero error code */
-    };
-
-    enum class RequestCode : uint8_t {
-        NOP = 0x00,
-        STRING_LOOPBACK = 0x01,
-        SEND_UHF_TX_FRAME = 0x02,
-        SEND_SBAND_TX_FRAME = 0x03,
-        GET_UHF_RX_FRAME = 0x04,
-        GET_TOTAL_UHF_TX_CODEWORDS_TRANSMITTED = 0x05,
-        GET_TOTAL_SBAND_TX_CODEWORDS_TRANSMITTED = 0x06,
-        GET_TOTAL_UHF_RX_PREAMBLES_DETECTED = 0x07,
-        GET_TOTAL_UHF_RX_CODEWORDS_DETECTED = 0x09,
-        GET_TOTAL_VALID_UHF_RX_CODEWORDS = 0x0A,
-        GET_PL_TEMPERATURE = 0x0B,
-        GET_OPERATING_MODE = 0x0C,
-        GET_HOUSEKEEPING_PARAMETERS = 0x0D,
-        GET_ALL_PARAMETERS = 0x0E,
-        RESET_UHF_TX_CHAIN = 0x0F,
-        RESET_SBAND_TX_CHAIN = 0x10,
-        RESET_UHF_RX_CHAIN = 0x11,
-        RESET_PL = 0x12,
-        SWITCH_OPERATING_MODE = 0x13,
-    };
-
-    enum class InterruptStatus  : uint8_t {
-        NONE = 0x5A,
-        RECEIVED_UHF_RX_CODEWORD_PREAMBLE = 0xC3,
-        RECEIVED_UHF_RX_FRAME = 0x8B,
-    };
-
-    enum class CRCCodes : uint8_t {
-        ErrorCodeOk = 0x00,
-        InvalidCrcMarker = 0xE1,
-        InvalidRequestMarker = 0xE2,
-    };
-
-    /* The max hamming distance of 3 uint8_t numbers */
-    enum class InterruptMagic : uint8_t {
-        NONE = 0x00, /* 00000000 */
-        RECEIVED_UHF_RX_CODEWORD_PREAMBLE = 0x0F /* 00001111 */,
-        RECEIVED_UHF_RX_FRAME = 0xF0 /* 11110000 */,
-    };
+using CrcFunction = etl::delegate<uint32_t(etl::span<const uint8_t>)>;
+using InterruptStatusHandler = etl::delegate<void(InterruptStatus)>;
 
 
+class ac7z020 {
+public:
+    etl::expected<void, Error> Initialize(SPI_HandleTypeDef* spiHandle, CrcFunction crcFunction, InterruptStatusHandler handler);
 
-    /* ------------------------------------------------------------------
-     * Transaction format
-     *------------------------------------------------------------------
-     */
-    inline constexpr uint8_t RequestCodeLength = 1;
-    inline constexpr uint16_t CrcLength = 4;
-    inline constexpr uint16_t HeaderPhaseLength = 4;   /* The bytes are for code,magic, Frame Length MSB, LSB */
-    inline constexpr uint16_t ProcessingDelayBytes = 2;   // TODO: measure on the EQM
-    inline constexpr uint16_t ErrorCodeLength = 1;
-    inline constexpr uint16_t DmaThresholdBytes = 32;  /* below this polling is faster than DMA */
 
-    inline constexpr uint8_t RequestCodeCount = 19;
-
-    struct RequestInfo {
-        RequestCode code;
-        bool isFrameRead;
-        uint16_t requestPayloadLength;
-        uint16_t responsePayloadLength;
-    };
-
-    /* ------------------------------------------------------------------
-     * Lengths of each request and response in bytes
-     *------------------------------------------------------------------
+    /** ----------------
+     * Public API: one function per RequestCode
+     * ----------------
      */
 
-    inline constexpr uint16_t MaxRequest = 1000; // TODO: confirm
-    inline constexpr uint16_t MaxResponse = 1000; // TODO: confirm
+    etl::expected<void, Error> nop(); /* Sends a side-effect-free NOP to fetch the 4-byte header (InterruptStatus + FrameLength). */
 
-    inline constexpr uint16_t NopRequestPayloadLength = 0;
-    inline constexpr uint16_t NopResponsePayloadLength = 0;
+    etl::expected<uint16_t, Error> stringLoopback(etl::span<const uint8_t> txData, etl::span<uint8_t> rxData);
 
-    inline constexpr uint16_t StringLoopbackRequestPayloadLength = 0; // TODO: confirm
-    inline constexpr uint16_t StringLoopbackResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<void, Error> sendUhfTxFrame(etl::span<const uint8_t> frame);
 
-    inline constexpr uint16_t SendUhfTxFrameRequestPayloadLength = 256;
-    inline constexpr uint16_t SendUhfTxFrameResponsePayloadLength = 0;
+    etl::expected<void, Error> sendSbandTxFrame(etl::span<const uint8_t> frame);
 
-    inline constexpr uint16_t SendSbandTxFrameRequestPayloadLength = 256;
-    inline constexpr uint16_t SendSbandTxFrameResponsePayloadLength = 0;
+    etl::expected<uint16_t, Error> getUhfRxFrame(etl::span<uint8_t> destination);
 
-    inline constexpr uint16_t GetUhfRxFrameRequestPayloadLength = 0;
-    inline constexpr uint16_t GetUhfRxFrameResponsePayloadLength = 0; // TODO: confirm
-    inline constexpr uint16_t MaxUhfRxFrameLength = 256;
+    etl::expected<uint16_t, Error> getTotalUhfTxCodewordsTransmitted(etl::span<uint8_t> destination);
 
-    inline constexpr uint16_t GetTotalUhfTxCodewordsTransmittedRequestPayloadLength = 0;
-    inline constexpr uint16_t GetTotalUhfTxCodewordsTransmittedResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<uint16_t, Error> getTotalSbandTxCodewordsTransmitted(etl::span<uint8_t> destination);
 
-    inline constexpr uint16_t GetTotalSbandTxCodewordsTransmittedRequestPayloadLength = 0;
-    inline constexpr uint16_t GetTotalSbandTxCodewordsTransmittedResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<uint16_t, Error> getTotalUhfRxPreamblesDetected(etl::span<uint8_t> destination);
 
-    inline constexpr uint16_t GetTotalUhfRxPreamblesDetectedRequestPayloadLength = 0;
-    inline constexpr uint16_t GetTotalUhfRxPreamblesDetectedResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<uint16_t, Error> getTotalUhfRxCodewordsDetected(etl::span<uint8_t> destination);
 
-    inline constexpr uint16_t GetTotalUhfRxCodewordsDetectedRequestPayloadLength = 0;
-    inline constexpr uint16_t GetTotalUhfRxCodewordsDetectedResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<uint16_t, Error> getTotalValidUhfRxCodewords(etl::span<uint8_t> destination);
 
-    inline constexpr uint16_t GetTotalValidUhfRxCodewordsRequestPayloadLength = 0;
-    inline constexpr uint16_t GetTotalValidUhfRxCodewordsResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<uint16_t, Error> getPlTemperature(etl::span<uint8_t> destination);
 
-    inline constexpr uint16_t GetPlTemperatureRequestPayloadLength = 0;
-    inline constexpr uint16_t GetPlTemperatureResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<uint16_t, Error> getOperatingMode(etl::span<uint8_t> destination);
 
-    inline constexpr uint16_t GetOperatingModeRequestPayloadLength = 0;
-    inline constexpr uint16_t GetOperatingModeResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<uint16_t, Error> getHousekeepingParameters(etl::span<uint8_t> destination);
 
-    inline constexpr uint16_t GetHousekeepingParametersRequestPayloadLength = 0;
-    inline constexpr uint16_t GetHousekeepingParametersResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<uint16_t, Error> getAllParameters(etl::span<uint8_t> destination);
 
-    inline constexpr uint16_t GetAllParametersRequestPayloadLength = 0;
-    inline constexpr uint16_t GetAllParametersResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<void, Error> resetUhfTxChain();
 
-    inline constexpr uint16_t ResetUhfTxChainRequestPayloadLength = 0;
-    inline constexpr uint16_t ResetUhfTxChainResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<void, Error> resetSbandTxChain();
 
-    inline constexpr uint16_t ResetSbandTxChainRequestPayloadLength = 0;
-    inline constexpr uint16_t ResetSbandTxChainResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<void, Error> resetUhfRxChain();
 
-    inline constexpr uint16_t ResetUhfRxChainRequestPayloadLength = 0;
-    inline constexpr uint16_t ResetUhfRxChainResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<void, Error> resetPl();
 
-    inline constexpr uint16_t ResetPlRequestPayloadLength = 0;
-    inline constexpr uint16_t ResetPlResponsePayloadLength = 0; // TODO: confirm
+    etl::expected<void, Error> switchOperatingMode(etl::span<const uint8_t> modeData);
 
-    inline constexpr uint16_t SwitchOperatingModeRequestPayloadLength = 0; // TODO: confirm
-    inline constexpr uint16_t SwitchOperatingModeResponsePayloadLength = 0;
+    /** ----------------
+     * Protocol & transaction helpers
+     * ----------------
+     */
+    /*Searchs through the RequestTableand to find request code so It can take the lengths of each Request/Resonse */
+    const RequestInfo* findRequestInfo(RequestCode request) const;
 
-    inline constexpr etl::array<RequestInfo, RequestCodeCount> RequestTable = {{
-        {RequestCode::NOP,                                      false, NopRequestPayloadLength, NopResponsePayloadLength},
-        {RequestCode::STRING_LOOPBACK,                          false, StringLoopbackRequestPayloadLength, StringLoopbackResponsePayloadLength},
-        {RequestCode::SEND_UHF_TX_FRAME,                        false, SendUhfTxFrameRequestPayloadLength, SendUhfTxFrameResponsePayloadLength},
-        {RequestCode::SEND_SBAND_TX_FRAME,                      false, SendSbandTxFrameRequestPayloadLength, SendSbandTxFrameResponsePayloadLength},
-        {RequestCode::GET_UHF_RX_FRAME,                         true,  GetUhfRxFrameRequestPayloadLength, GetUhfRxFrameResponsePayloadLength},
-        {RequestCode::GET_TOTAL_UHF_TX_CODEWORDS_TRANSMITTED,   false, GetTotalUhfTxCodewordsTransmittedRequestPayloadLength, GetTotalUhfTxCodewordsTransmittedResponsePayloadLength},
-        {RequestCode::GET_TOTAL_SBAND_TX_CODEWORDS_TRANSMITTED, false, GetTotalSbandTxCodewordsTransmittedRequestPayloadLength, GetTotalSbandTxCodewordsTransmittedResponsePayloadLength},
-        {RequestCode::GET_TOTAL_UHF_RX_PREAMBLES_DETECTED,      false, GetTotalUhfRxPreamblesDetectedRequestPayloadLength, GetTotalUhfRxPreamblesDetectedResponsePayloadLength},
-        {RequestCode::GET_TOTAL_UHF_RX_CODEWORDS_DETECTED,      false, GetTotalUhfRxCodewordsDetectedRequestPayloadLength, GetTotalUhfRxCodewordsDetectedResponsePayloadLength},
-        {RequestCode::GET_TOTAL_VALID_UHF_RX_CODEWORDS,         false, GetTotalValidUhfRxCodewordsRequestPayloadLength, GetTotalValidUhfRxCodewordsResponsePayloadLength},
-        {RequestCode::GET_PL_TEMPERATURE,                       false, GetPlTemperatureRequestPayloadLength, GetPlTemperatureResponsePayloadLength},
-        {RequestCode::GET_OPERATING_MODE,                       false, GetOperatingModeRequestPayloadLength, GetOperatingModeResponsePayloadLength},
-        {RequestCode::GET_HOUSEKEEPING_PARAMETERS,              false, GetHousekeepingParametersRequestPayloadLength, GetHousekeepingParametersResponsePayloadLength},
-        {RequestCode::GET_ALL_PARAMETERS,                       false, GetAllParametersRequestPayloadLength, GetAllParametersResponsePayloadLength},
-        {RequestCode::RESET_UHF_TX_CHAIN,                       false, ResetUhfTxChainRequestPayloadLength, ResetUhfTxChainResponsePayloadLength},
-        {RequestCode::RESET_SBAND_TX_CHAIN,                     false, ResetSbandTxChainRequestPayloadLength, ResetSbandTxChainResponsePayloadLength},
-        {RequestCode::RESET_UHF_RX_CHAIN,                       false, ResetUhfRxChainRequestPayloadLength, ResetUhfRxChainResponsePayloadLength},
-        {RequestCode::RESET_PL,                                 false, ResetPlRequestPayloadLength, ResetPlResponsePayloadLength},
-        {RequestCode::SWITCH_OPERATING_MODE,                    false, SwitchOperatingModeRequestPayloadLength, SwitchOperatingModeResponsePayloadLength},
-    }};
+    etl::expected<uint16_t, Error> buildRequest(RequestCode request, etl::span<const uint8_t> txPayload, etl::span<uint8_t> tx, const CrcFunction& crcFn);
 
-    inline constexpr uint16_t MaxTransactionLength =
-        sizeof(RequestCode) + MaxRequest + CrcLength
-        + ProcessingDelayBytes + sizeof(Error)
-        + MaxResponse + CrcLength;
+    /*
+     * The brain function of the driver,
+     * calls builds requests,crc calculation, It sends and receives spi transactions, calls the validateResponse  and returns the length of the response
+     */
+    etl::expected<uint16_t, Error> Transaction(RequestCode request, etl::span<const uint8_t> requestPayload, etl::span<uint8_t> responsePayload);
 
-}
+    etl::expected<void, Error> transferDMA(etl::span<uint8_t> tx,etl::span<uint8_t> rx);
+
+    etl::expected<void, Error> transferPolling(etl::span<uint8_t> tx,etl::span<uint8_t> rx);
+
+    /**
+     * Checks a response of the form [error code][payload][crc32].
+     * Detects the "invalid CRC" / "invalid request" markers, the CRC and the error code.
+     */
+    etl::expected<void, Error> validateResponse(etl::span<const uint8_t> response, const CrcFunction& crcFn) const;
+
+    etl::expected<void,Error> configureBootPins(BootOption bootOption);
+
+
+private:
+    etl::expected<void, Error> voidTransaction(RequestCode request, etl::span<const uint8_t> requestPayload = {});
+
+    SPI_HandleTypeDef* hspi = nullptr;
+    CrcFunction crc;
+    InterruptStatusHandler interruptStatusHandler;
+
+    static constexpr uint16_t responseOffset(uint16_t requestLength) {
+        return requestLength + ProcessingDelayBytes;
+    }
+
+    static constexpr uint16_t totalLength(uint16_t requestLength, uint16_t responsePayloadLength) {
+        return responseOffset(requestLength) + ErrorCodeLength + responsePayloadLength + CrcLength;
+    }
+
+    static constexpr etl::optional<RequestInfo> findRequestInfo(RequestCode request) {
+    switch (request) {
+        case RequestCode::NOP:
+            return RequestInfo{request, false, NopRequestPayloadLength, NopResponsePayloadLength};
+
+        case RequestCode::STRING_LOOPBACK:
+            return RequestInfo{request, false, StringLoopbackRequestPayloadLength, StringLoopbackResponsePayloadLength};
+
+        case RequestCode::SEND_UHF_TX_FRAME:
+            return RequestInfo{request, false, SendUhfTxFrameRequestPayloadLength, SendUhfTxFrameResponsePayloadLength};
+
+        case RequestCode::SEND_SBAND_TX_FRAME:
+            return RequestInfo{request, false, SendSbandTxFrameRequestPayloadLength, SendSbandTxFrameResponsePayloadLength};
+
+        case RequestCode::GET_UHF_RX_FRAME:
+            return RequestInfo{request, true, GetUhfRxFrameRequestPayloadLength, GetUhfRxFrameResponsePayloadLength};
+
+        case RequestCode::GET_TOTAL_UHF_TX_CODEWORDS_TRANSMITTED:
+            return RequestInfo{request, false, GetTotalUhfTxCodewordsTransmittedRequestPayloadLength, GetTotalUhfTxCodewordsTransmittedResponsePayloadLength};
+
+        case RequestCode::GET_TOTAL_SBAND_TX_CODEWORDS_TRANSMITTED:
+            return RequestInfo{request, false, GetTotalSbandTxCodewordsTransmittedRequestPayloadLength, GetTotalSbandTxCodewordsTransmittedResponsePayloadLength};
+
+        case RequestCode::GET_TOTAL_UHF_RX_PREAMBLES_DETECTED:
+            return RequestInfo{request, false, GetTotalUhfRxPreamblesDetectedRequestPayloadLength, GetTotalUhfRxPreamblesDetectedResponsePayloadLength};
+
+        case RequestCode::GET_TOTAL_UHF_RX_CODEWORDS_DETECTED:
+            return RequestInfo{request, false, GetTotalUhfRxCodewordsDetectedRequestPayloadLength, GetTotalUhfRxCodewordsDetectedResponsePayloadLength};
+
+        case RequestCode::GET_TOTAL_VALID_UHF_RX_CODEWORDS:
+            return RequestInfo{request, false, GetTotalValidUhfRxCodewordsRequestPayloadLength, GetTotalValidUhfRxCodewordsResponsePayloadLength};
+
+        case RequestCode::GET_PL_TEMPERATURE:
+            return RequestInfo{request, false, GetPlTemperatureRequestPayloadLength, GetPlTemperatureResponsePayloadLength};
+
+        case RequestCode::GET_OPERATING_MODE:
+            return RequestInfo{request, false, GetOperatingModeRequestPayloadLength, GetOperatingModeResponsePayloadLength};
+
+        case RequestCode::GET_HOUSEKEEPING_PARAMETERS:
+            return RequestInfo{request, false, GetHousekeepingParametersRequestPayloadLength, GetHousekeepingParametersResponsePayloadLength};
+
+        case RequestCode::GET_ALL_PARAMETERS:
+            return RequestInfo{request, false, GetAllParametersRequestPayloadLength, GetAllParametersResponsePayloadLength};
+
+        case RequestCode::RESET_UHF_TX_CHAIN:
+            return RequestInfo{request, false, ResetUhfTxChainRequestPayloadLength, ResetUhfTxChainResponsePayloadLength};
+
+        case RequestCode::RESET_SBAND_TX_CHAIN:
+            return RequestInfo{request, false, ResetSbandTxChainRequestPayloadLength, ResetSbandTxChainResponsePayloadLength};
+
+        case RequestCode::RESET_UHF_RX_CHAIN:
+            return RequestInfo{request, false, ResetUhfRxChainRequestPayloadLength, ResetUhfRxChainResponsePayloadLength};
+
+        case RequestCode::RESET_PL:
+            return RequestInfo{request, false, ResetPlRequestPayloadLength, ResetPlResponsePayloadLength};
+
+        case RequestCode::SWITCH_OPERATING_MODE:
+            return RequestInfo{request, false, SwitchOperatingModeRequestPayloadLength, SwitchOperatingModeResponsePayloadLength};
+
+        default:
+            return etl::nullopt;
+        }
+    }
+
+    static constexpr etl::optional<InterruptStatus> decodeInterruptStatus(uint8_t code, uint8_t magic) {
+        switch (static_cast<InterruptStatus>(code)) {
+        case InterruptStatus::NONE:
+            if (magic == static_cast<uint8_t>(InterruptMagic::NONE)) {
+                return InterruptStatus::NONE;
+            }
+            return etl::nullopt;
+        case InterruptStatus::RECEIVED_UHF_RX_CODEWORD_PREAMBLE:
+            if (magic == static_cast<uint8_t>(InterruptMagic::RECEIVED_UHF_RX_CODEWORD_PREAMBLE)) {
+                return InterruptStatus::RECEIVED_UHF_RX_CODEWORD_PREAMBLE;
+            }
+            return etl::nullopt;
+        case InterruptStatus::RECEIVED_UHF_RX_FRAME:
+            if (magic == static_cast<uint8_t>(InterruptMagic::RECEIVED_UHF_RX_FRAME)) {
+                return InterruptStatus::RECEIVED_UHF_RX_FRAME;
+            }
+            return etl::nullopt;
+        default:
+            return etl::nullopt;
+        }
+    }
+
+    static constexpr uint8_t DummyBytes = 0x00;
+    static constexpr uint16_t BootDelayMS = 1000;
+    static constexpr uint16_t PowerDelayMs = 500;
+    static constexpr uint32_t PollingTimeoutMs = 10;
+    static constexpr uint32_t DmaTimeoutMs = 20;   // TODO: MaxTransactionLength * 8 / SPI speed and also with a margin
+
+    /// The driver's own buffers: contiguous for the CRC and SPI transfers.
+    etl::array<uint8_t, MaxTransactionLength> txBuffer{};
+    etl::array<uint8_t, MaxTransactionLength> rxBuffer{};
+};
+
+} // namespace AC7Z020
