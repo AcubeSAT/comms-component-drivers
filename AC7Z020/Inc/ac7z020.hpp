@@ -16,7 +16,7 @@ using InterruptStatusHandler = etl::delegate<void(InterruptStatus)>;
 
 class ac7z020 {
 public:
-    etl::expected<void, Error> Initialize(SPI_HandleTypeDef* spiHandle, CrcFunction crcFunction, InterruptStatusHandler handler);
+    etl::expected<void, Error> Initialize(SPI_HandleTypeDef* spiHandle, CrcFunction crcFunction, InterruptStatusHandler handler, BootOption bootOption);
 
 
     /** ----------------
@@ -34,23 +34,23 @@ public:
 
     etl::expected<uint16_t, Error> getUhfRxFrame(etl::span<uint8_t> destination);
 
-    etl::expected<uint16_t, Error> getTotalUhfTxCodewordsTransmitted(etl::span<uint8_t> destination);
+    etl::expected<uint32_t, Error> getTotalUhfTxCodewordsTransmitted();
 
-    etl::expected<uint16_t, Error> getTotalSbandTxCodewordsTransmitted(etl::span<uint8_t> destination);
+    etl::expected<uint32_t, Error> getTotalSbandTxCodewordsTransmitted();
 
-    etl::expected<uint16_t, Error> getTotalUhfRxPreamblesDetected(etl::span<uint8_t> destination);
+    etl::expected<uint32_t, Error> getTotalUhfRxPreamblesDetected();
 
-    etl::expected<uint16_t, Error> getTotalUhfRxCodewordsDetected(etl::span<uint8_t> destination);
+    etl::expected<uint32_t, Error> getTotalUhfRxCodewordsDetected();
 
-    etl::expected<uint16_t, Error> getTotalValidUhfRxCodewords(etl::span<uint8_t> destination);
+    etl::expected<uint32_t, Error> getTotalValidUhfRxCodewords();
 
-    etl::expected<uint16_t, Error> getPlTemperature(etl::span<uint8_t> destination);
+    etl::expected<uint32_t, Error> getPlTemperature(); // TODO: confirm exact scalar type with FPGA spec
 
-    etl::expected<uint16_t, Error> getOperatingMode(etl::span<uint8_t> destination);
+    etl::expected<uint8_t, Error> getOperatingMode(); // TODO: confirm exact type/enum with FPGA spec
 
-    etl::expected<uint16_t, Error> getHousekeepingParameters(etl::span<uint8_t> destination);
+    etl::expected<uint16_t, Error> getHousekeepingParameters(etl::span<uint8_t> destination); // TODO: replace with struct once defined
 
-    etl::expected<uint16_t, Error> getAllParameters(etl::span<uint8_t> destination);
+    etl::expected<uint16_t, Error> getAllParameters(etl::span<uint8_t> destination); // TODO: replace with struct once defined
 
     etl::expected<void, Error> resetUhfTxChain();
 
@@ -60,28 +60,28 @@ public:
 
     etl::expected<void, Error> resetPl();
 
-    etl::expected<void, Error> switchOperatingMode(etl::span<const uint8_t> modeData);
+    etl::expected<void, Error> switchOperatingMode(uint8_t mode); // TODO: set SwitchOperatingModeRequestPayloadLength = 1 when confirmed
 
+
+    void configureBootPins(BootOption bootOption);
+
+
+private:
     /** ----------------
      * Protocol & transaction helpers
      * ----------------
      */
-    /*Searchs through the RequestTableand to find request code so It can take the lengths of each Request/Resonse */
-    const RequestInfo* findRequestInfo(RequestCode request) const;
-
     etl::expected<uint16_t, Error> buildRequest(RequestCode request, etl::span<const uint8_t> txPayload, etl::span<uint8_t> tx, const CrcFunction& crcFn);
 
-    /*
+    /**
      * The brain function of the driver,
-     * calls builds requests,crc calculation, It sends and receives spi transactions, calls the validateResponse  and returns the length of the response
+     * calls builds requests,crc calculation,it sends and receives spi transactions, calls the validateResponse  and returns the length of the response
      */
     etl::expected<uint16_t, Error> Transaction(RequestCode request, etl::span<const uint8_t> requestPayload, etl::span<uint8_t> responsePayload);
 
-    etl::optional<InterruptStatus> decodeInterruptStatus(uint8_t code, uint8_t magic) const;
+    etl::expected<void, Error> transferDMA(etl::span<const uint8_t> tx, etl::span<uint8_t> rx);
 
-    etl::expected<void, Error> transferDMA(const uint8_t* tx, uint8_t* rx, uint16_t numBytes);
-
-    etl::expected<void, Error> transferPolling(const uint8_t* tx, uint8_t* rx, uint16_t numBytes);
+    etl::expected<void, Error> transferPolling(etl::span<const uint8_t> tx, etl::span<uint8_t> rx);
 
     /**
      * Checks a response of the form [error code][payload][crc32].
@@ -89,11 +89,11 @@ public:
      */
     etl::expected<void, Error> validateResponse(etl::span<const uint8_t> response, const CrcFunction& crcFn) const;
 
-    etl::expected<void,Error> configureBootPins(BootOption bootOption);
+    etl::expected<void, Error> transfer(uint16_t total, etl::span<const uint8_t> tx, etl::span<uint8_t> rx);
 
+    etl::expected<void, Error> transactionWithoutResponse(RequestCode request, etl::span<const uint8_t> requestPayload = {});
 
-private:
-    etl::expected<void, Error> voidTransaction(RequestCode request, etl::span<const uint8_t> requestPayload = {});
+    etl::expected<uint32_t, Error> readU32Transaction(RequestCode request);
 
     SPI_HandleTypeDef* hspi = nullptr;
     CrcFunction crc;
@@ -107,7 +107,7 @@ private:
         return responseOffset(requestLength) + ErrorCodeLength + responsePayloadLength + CrcLength;
     }
 
-    static constexpr etl::optional<RequestInfo> findRequestInfo(RequestCode request) {
+    static constexpr RequestInfo findRequestInfo(RequestCode request) {
     switch (request) {
         case RequestCode::NOP:
             return RequestInfo{request, false, NopRequestPayloadLength, NopResponsePayloadLength};
@@ -167,12 +167,33 @@ private:
             return RequestInfo{request, false, SwitchOperatingModeRequestPayloadLength, SwitchOperatingModeResponsePayloadLength};
 
         default:
+            return RequestInfo{request, false, 0, 0, false};
+        }
+    }
+
+    static inline etl::optional<InterruptStatus> decodeInterruptStatus(uint8_t code, uint8_t magic) {
+        switch (static_cast<InterruptStatus>(code)) {
+        case InterruptStatus::NONE:
+            if (magic == static_cast<uint8_t>(InterruptMagic::NONE)) {
+                return InterruptStatus::NONE;
+            }
+            return etl::nullopt;
+        case InterruptStatus::RECEIVED_UHF_RX_CODEWORD_PREAMBLE:
+            if (magic == static_cast<uint8_t>(InterruptMagic::RECEIVED_UHF_RX_CODEWORD_PREAMBLE)) {
+                return InterruptStatus::RECEIVED_UHF_RX_CODEWORD_PREAMBLE;
+            }
+            return etl::nullopt;
+        case InterruptStatus::RECEIVED_UHF_RX_FRAME:
+            if (magic == static_cast<uint8_t>(InterruptMagic::RECEIVED_UHF_RX_FRAME)) {
+                return InterruptStatus::RECEIVED_UHF_RX_FRAME;
+            }
+            return etl::nullopt;
+        default:
             return etl::nullopt;
         }
     }
 
-    static constexpr
-
+    static constexpr uint8_t DummyBytes = 0x00;
     static constexpr uint16_t BootDelayMS = 1000;
     static constexpr uint16_t PowerDelayMs = 500;
     static constexpr uint32_t PollingTimeoutMs = 10;
