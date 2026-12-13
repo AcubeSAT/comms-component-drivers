@@ -16,7 +16,7 @@ namespace AC7Z020 {
         CRC_CALCULATION_FAILED,
         SPI_TRANSFER_FAILED_DMA,
         SPI_TRANSFER_FAILED_POLLING,      /* HAL returned an error */
-        SPI_DMA_TIMEOUT,/* DMA did not finish in time */
+        SPI_DMA_TIMEOUT,                  /* DMA did not finish in time */
         NOT_INITIALIZED_DMASEMAPHORE,
         INVALID_FRAME_LENGTH,             /* the Frame Length header is 0 or too big */
         INVALID_RESPONSE_SIZE,
@@ -100,64 +100,51 @@ namespace AC7Z020 {
 
     inline constexpr uint16_t MaxRequest = 1000; // TODO: confirm
     inline constexpr uint16_t MaxResponse = 1000; // TODO: confirm
-
-    inline constexpr uint16_t NopRequestPayloadLength = 0;
-    inline constexpr uint16_t NopResponsePayloadLength = 0;
-
-    inline constexpr uint16_t StringLoopbackRequestPayloadLength = 0; // TODO: confirm
-    inline constexpr uint16_t StringLoopbackResponsePayloadLength = 0; // TODO: confirm
-
-    inline constexpr uint16_t SendUhfTxFrameRequestPayloadLength = 256;
-    inline constexpr uint16_t SendUhfTxFrameResponsePayloadLength = 0;
-
-    inline constexpr uint16_t SendSbandTxFrameRequestPayloadLength = 256;
-    inline constexpr uint16_t SendSbandTxFrameResponsePayloadLength = 0;
-
-    inline constexpr uint16_t GetUhfRxFrameRequestPayloadLength = 0;
-    inline constexpr uint16_t GetUhfRxFrameResponsePayloadLength = 0; // TODO: confirm
     inline constexpr uint16_t MaxUhfRxFrameLength = 256;
 
-    inline constexpr uint16_t GetTotalUhfTxCodewordsTransmittedRequestPayloadLength = 0;
-    inline constexpr uint16_t GetTotalUhfTxCodewordsTransmittedResponsePayloadLength = 0; // TODO: confirm
+    enum class RequestPayloadLength : uint16_t {
+        NOP = 0,
+        STRING_LOOPBACK = 0, // TODO: confirm
+        SEND_UHF_TX_FRAME = 256,
+        SEND_SBAND_TX_FRAME = 256,
+        GET_UHF_RX_FRAME = 0,
+        GET_TOTAL_UHF_TX_CODEWORDS_TRANSMITTED = 0,
+        GET_TOTAL_SBAND_TX_CODEWORDS_TRANSMITTED = 0,
+        GET_TOTAL_UHF_RX_PREAMBLES_DETECTED = 0,
+        GET_TOTAL_UHF_RX_CODEWORDS_DETECTED = 0,
+        GET_TOTAL_VALID_UHF_RX_CODEWORDS = 0,
+        GET_PL_TEMPERATURE = 0,
+        GET_OPERATING_MODE = 0,
+        GET_HOUSEKEEPING_PARAMETERS = 0,
+        GET_ALL_PARAMETERS = 0,
+        RESET_UHF_TX_CHAIN = 0,
+        RESET_SBAND_TX_CHAIN = 0,
+        RESET_UHF_RX_CHAIN = 0,
+        RESET_PL = 0,
+        SWITCH_OPERATING_MODE = 0, // TODO: confirm
+    };
 
-    inline constexpr uint16_t GetTotalSbandTxCodewordsTransmittedRequestPayloadLength = 0;
-    inline constexpr uint16_t GetTotalSbandTxCodewordsTransmittedResponsePayloadLength = 0; // TODO: confirm
-
-    inline constexpr uint16_t GetTotalUhfRxPreamblesDetectedRequestPayloadLength = 0;
-    inline constexpr uint16_t GetTotalUhfRxPreamblesDetectedResponsePayloadLength = 0; // TODO: confirm
-
-    inline constexpr uint16_t GetTotalUhfRxCodewordsDetectedRequestPayloadLength = 0;
-    inline constexpr uint16_t GetTotalUhfRxCodewordsDetectedResponsePayloadLength = 0; // TODO: confirm
-
-    inline constexpr uint16_t GetTotalValidUhfRxCodewordsRequestPayloadLength = 0;
-    inline constexpr uint16_t GetTotalValidUhfRxCodewordsResponsePayloadLength = 0; // TODO: confirm
-
-    inline constexpr uint16_t GetPlTemperatureRequestPayloadLength = 0;
-    inline constexpr uint16_t GetPlTemperatureResponsePayloadLength = 0; // TODO: confirm
-
-    inline constexpr uint16_t GetOperatingModeRequestPayloadLength = 0;
-    inline constexpr uint16_t GetOperatingModeResponsePayloadLength = 0; // TODO: confirm
-
-    inline constexpr uint16_t GetHousekeepingParametersRequestPayloadLength = 0;
-    inline constexpr uint16_t GetHousekeepingParametersResponsePayloadLength = 0; // TODO: confirm
-
-    inline constexpr uint16_t GetAllParametersRequestPayloadLength = 0;
-    inline constexpr uint16_t GetAllParametersResponsePayloadLength = 0; // TODO: confirm
-
-    inline constexpr uint16_t ResetUhfTxChainRequestPayloadLength = 0;
-    inline constexpr uint16_t ResetUhfTxChainResponsePayloadLength = 0; // TODO: confirm
-
-    inline constexpr uint16_t ResetSbandTxChainRequestPayloadLength = 0;
-    inline constexpr uint16_t ResetSbandTxChainResponsePayloadLength = 0; // TODO: confirm
-
-    inline constexpr uint16_t ResetUhfRxChainRequestPayloadLength = 0;
-    inline constexpr uint16_t ResetUhfRxChainResponsePayloadLength = 0; // TODO: confirm
-
-    inline constexpr uint16_t ResetPlRequestPayloadLength = 0;
-    inline constexpr uint16_t ResetPlResponsePayloadLength = 0; // TODO: confirm
-
-    inline constexpr uint16_t SwitchOperatingModeRequestPayloadLength = 0; // TODO: confirm
-    inline constexpr uint16_t SwitchOperatingModeResponsePayloadLength = 0;
+    enum class ResponsePayloadLength : uint16_t {
+        NOP = 0,
+        STRING_LOOPBACK = 0, // TODO: confirm
+        SEND_UHF_TX_FRAME = 0,
+        SEND_SBAND_TX_FRAME = 0,
+        GET_UHF_RX_FRAME = 0, // TODO: confirm
+        GET_TOTAL_UHF_TX_CODEWORDS_TRANSMITTED = 0, // TODO: confirm
+        GET_TOTAL_SBAND_TX_CODEWORDS_TRANSMITTED = 0, // TODO: confirm
+        GET_TOTAL_UHF_RX_PREAMBLES_DETECTED = 0, // TODO: confirm
+        GET_TOTAL_UHF_RX_CODEWORDS_DETECTED = 0, // TODO: confirm
+        GET_TOTAL_VALID_UHF_RX_CODEWORDS = 0, // TODO: confirm
+        GET_PL_TEMPERATURE = 0, // TODO: confirm
+        GET_OPERATING_MODE = 0, // TODO: confirm
+        GET_HOUSEKEEPING_PARAMETERS = 0, // TODO: confirm
+        GET_ALL_PARAMETERS = 0, // TODO: confirm
+        RESET_UHF_TX_CHAIN = 0, // TODO: confirm
+        RESET_SBAND_TX_CHAIN = 0, // TODO: confirm
+        RESET_UHF_RX_CHAIN = 0, // TODO: confirm
+        RESET_PL = 0, // TODO: confirm
+        SWITCH_OPERATING_MODE = 0,
+    };
 
     inline constexpr uint16_t MaxTransactionLength =
         sizeof(RequestCode) + MaxRequest + CrcLength

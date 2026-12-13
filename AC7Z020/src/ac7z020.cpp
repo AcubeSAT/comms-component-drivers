@@ -106,7 +106,7 @@ etl::expected<uint16_t, Error> ac7z020::buildRequest(RequestCode request, etl::s
         return etl::unexpected(Error::INVALID_BUFFER_SIZE);
     }
 
-    etl::fill(tx.begin(), tx.end(),DummyBytes);
+    etl::fill(tx.begin(), tx.end(), DummyBytes);
     tx[0] = static_cast<uint8_t>(request);
     etl::copy_n(txPayload.begin(), txPayload.size(), tx.begin() + RequestCodeLength);
 
@@ -223,8 +223,8 @@ etl::expected<uint16_t, Error> ac7z020::resolveResponseLength(const RequestInfo&
         return etl::unexpected(Error::INVALID_RESPONSE);
     }
 
-    const uint16_t total = totalLength(requestLength, responseLength);
-    if (total > MaxTransactionLength) {
+    const auto total = totalLength(requestLength, responseLength);
+    if (!total.has_value() || *total > MaxTransactionLength) {
         return etl::unexpected(Error::INVALID_REQUEST_OR_RESPONSE);
     }
 
@@ -267,9 +267,12 @@ etl::expected<uint16_t, Error> ac7z020::Transaction(RequestCode request, etl::sp
     }
     const uint16_t responseLength = *resolvedLength;
 
-    const uint16_t total = totalLength(*requestLength, responseLength);
+    const auto total = totalLength(*requestLength, responseLength);
+    if (!total.has_value()) {
+        return etl::unexpected(Error::INVALID_REQUEST_OR_RESPONSE);
+    }
 
-    const auto status = transfer_DMA_Polling(total, txBuffer, rxBuffer);
+    const auto status = transfer_DMA_Polling(*total, txBuffer, rxBuffer);
 
     chipSelect.release();
 
@@ -277,7 +280,11 @@ etl::expected<uint16_t, Error> ac7z020::Transaction(RequestCode request, etl::sp
         return etl::unexpected(status.error());
     }
 
-    const auto response = etl::span<const uint8_t>(rxBuffer).subspan(responseOffset(*requestLength), ErrorCodeLength + responseLength + CrcLength);
+    const auto offset = responseOffset(*requestLength);
+    if (!offset.has_value()) {
+        return etl::unexpected(Error::INVALID_REQUEST_OR_RESPONSE);
+    }
+    const auto response = etl::span<const uint8_t>(rxBuffer).subspan(*offset, ErrorCodeLength + responseLength + CrcLength);
 
     if (auto valid = validateResponse(response); !valid) {
         return etl::unexpected(valid.error());

@@ -7,24 +7,29 @@
 #include "etl/optional.h"
 #include "etl/span.h"
 #include <cstdint>
+#include "FreeRTOS.h"
+#include "semphr.h"
+
 
 namespace AC7Z020 {
 
-using CrcFunction = etl::delegate<uint32_t(etl::span<const uint8_t>)>;
+using CrcResult = etl::optional<uint32_t>;
+using CrcFunction = etl::delegate<CrcResult(etl::span<const uint8_t>)>;
 using InterruptStatusHandler = etl::delegate<void(InterruptStatus)>;
 
-
+/* FPGA-MCU SPI DRIVER */
 class ac7z020 {
 public:
     etl::expected<void, Error> Initialize(SPI_HandleTypeDef* spiHandle, CrcFunction crcFunction, InterruptStatusHandler handler, BootOption bootOption);
-
-
     /** ----------------
      * Public API: one function per RequestCode
      * ----------------
      */
 
-    etl::expected<void, Error> nop(); /* Sends a side-effect-free NOP to fetch the 4-byte header (InterruptStatus + FrameLength). */
+    etl::expected<void,Error> spiTransactionComplete();
+
+	/* Sends a side-effect-free NOP to fetch the 4-byte header (InterruptStatus + FrameLength). */
+    etl::expected<void, Error> nop();
 
     etl::expected<uint16_t, Error> stringLoopback(etl::span<const uint8_t> txData, etl::span<uint8_t> rxData);
 
@@ -63,15 +68,13 @@ public:
     etl::expected<void, Error> switchOperatingMode(uint8_t mode); // TODO: set SwitchOperatingModeRequestPayloadLength = 1 when confirmed
 
 
-    void configureBootPins(BootOption bootOption);
-
 
 private:
     /** ----------------
      * Protocol & transaction helpers
      * ----------------
      */
-    etl::expected<uint16_t, Error> buildRequest(RequestCode request, etl::span<const uint8_t> txPayload, etl::span<uint8_t> tx, const CrcFunction& crcFn);
+    etl::expected<uint16_t, Error> buildRequest(RequestCode request, etl::span<const uint8_t> txPayload, etl::span<uint8_t> tx);
 
     /**
      * The brain function of the driver,
@@ -87,84 +90,104 @@ private:
      * Checks a response of the form [error code][payload][crc32].
      * Detects the "invalid CRC" / "invalid request" markers, the CRC and the error code.
      */
-    etl::expected<void, Error> validateResponse(etl::span<const uint8_t> response, const CrcFunction& crcFn) const;
+    etl::expected<void, Error> validateResponse(etl::span<const uint8_t> response) const;
 
-    etl::expected<void, Error> transfer(uint16_t total, etl::span<const uint8_t> tx, etl::span<uint8_t> rx);
+    etl::expected<uint16_t, Error> resolveResponseLength(const RequestInfo& info, uint16_t requestLength, size_t maxResponseSize) const;
 
-    etl::expected<void, Error> transactionWithoutResponse(RequestCode request, etl::span<const uint8_t> requestPayload = {});
+    etl::expected<void, Error> transfer_DMA_Polling(uint16_t total, etl::span<const uint8_t> tx, etl::span<uint8_t> rx);
+
+    etl::expected<void, Error> transacteWithoutResponse(RequestCode request, etl::span<const uint8_t> requestPayload = {});
 
     etl::expected<uint32_t, Error> readU32Transaction(RequestCode request);
+
+	void configureBootPins(BootOption bootOption);
 
     SPI_HandleTypeDef* hspi = nullptr;
     CrcFunction crc;
     InterruptStatusHandler interruptStatusHandler;
 
-    static constexpr uint16_t responseOffset(uint16_t requestLength) {
-        return requestLength + ProcessingDelayBytes;
+    static inline etl::optional<uint16_t> responseOffset(uint16_t requestLength) {
+        const uint32_t offset = static_cast<uint32_t>(requestLength) + ProcessingDelayBytes;
+        if (offset > etl::numeric_limits<uint16_t>::max()) {
+            return etl::nullopt;
+        }
+        return static_cast<uint16_t>(offset);
     }
 
-    static constexpr uint16_t totalLength(uint16_t requestLength, uint16_t responsePayloadLength) {
-        return responseOffset(requestLength) + ErrorCodeLength + responsePayloadLength + CrcLength;
+    static inline etl::optional<uint16_t> totalLength(uint16_t requestLength, uint16_t responsePayloadLength) {
+        const auto offset = responseOffset(requestLength);
+        if (!offset.has_value()) {
+            return etl::nullopt;
+        }
+        const uint32_t total = static_cast<uint32_t>(*offset) + ErrorCodeLength + responsePayloadLength + CrcLength;
+        if (total > etl::numeric_limits<uint16_t>::max()) {
+            return etl::nullopt;
+        }
+        return static_cast<uint16_t>(total);
+    }
+
+    static constexpr RequestInfo makeRequestInfo(RequestCode request, bool isFrameRead, RequestPayloadLength reqLen, ResponsePayloadLength resLen) {
+        return RequestInfo{request, isFrameRead, static_cast<uint16_t>(reqLen), static_cast<uint16_t>(resLen)};
     }
 
     static constexpr RequestInfo findRequestInfo(RequestCode request) {
     switch (request) {
         case RequestCode::NOP:
-            return RequestInfo{request, false, NopRequestPayloadLength, NopResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::NOP, ResponsePayloadLength::NOP);
 
         case RequestCode::STRING_LOOPBACK:
-            return RequestInfo{request, false, StringLoopbackRequestPayloadLength, StringLoopbackResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::STRING_LOOPBACK, ResponsePayloadLength::STRING_LOOPBACK);
 
         case RequestCode::SEND_UHF_TX_FRAME:
-            return RequestInfo{request, false, SendUhfTxFrameRequestPayloadLength, SendUhfTxFrameResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::SEND_UHF_TX_FRAME, ResponsePayloadLength::SEND_UHF_TX_FRAME);
 
         case RequestCode::SEND_SBAND_TX_FRAME:
-            return RequestInfo{request, false, SendSbandTxFrameRequestPayloadLength, SendSbandTxFrameResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::SEND_SBAND_TX_FRAME, ResponsePayloadLength::SEND_SBAND_TX_FRAME);
 
         case RequestCode::GET_UHF_RX_FRAME:
-            return RequestInfo{request, true, GetUhfRxFrameRequestPayloadLength, GetUhfRxFrameResponsePayloadLength};
+            return makeRequestInfo(request, true, RequestPayloadLength::GET_UHF_RX_FRAME, ResponsePayloadLength::GET_UHF_RX_FRAME);
 
         case RequestCode::GET_TOTAL_UHF_TX_CODEWORDS_TRANSMITTED:
-            return RequestInfo{request, false, GetTotalUhfTxCodewordsTransmittedRequestPayloadLength, GetTotalUhfTxCodewordsTransmittedResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::GET_TOTAL_UHF_TX_CODEWORDS_TRANSMITTED, ResponsePayloadLength::GET_TOTAL_UHF_TX_CODEWORDS_TRANSMITTED);
 
         case RequestCode::GET_TOTAL_SBAND_TX_CODEWORDS_TRANSMITTED:
-            return RequestInfo{request, false, GetTotalSbandTxCodewordsTransmittedRequestPayloadLength, GetTotalSbandTxCodewordsTransmittedResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::GET_TOTAL_SBAND_TX_CODEWORDS_TRANSMITTED, ResponsePayloadLength::GET_TOTAL_SBAND_TX_CODEWORDS_TRANSMITTED);
 
         case RequestCode::GET_TOTAL_UHF_RX_PREAMBLES_DETECTED:
-            return RequestInfo{request, false, GetTotalUhfRxPreamblesDetectedRequestPayloadLength, GetTotalUhfRxPreamblesDetectedResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::GET_TOTAL_UHF_RX_PREAMBLES_DETECTED, ResponsePayloadLength::GET_TOTAL_UHF_RX_PREAMBLES_DETECTED);
 
         case RequestCode::GET_TOTAL_UHF_RX_CODEWORDS_DETECTED:
-            return RequestInfo{request, false, GetTotalUhfRxCodewordsDetectedRequestPayloadLength, GetTotalUhfRxCodewordsDetectedResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::GET_TOTAL_UHF_RX_CODEWORDS_DETECTED, ResponsePayloadLength::GET_TOTAL_UHF_RX_CODEWORDS_DETECTED);
 
         case RequestCode::GET_TOTAL_VALID_UHF_RX_CODEWORDS:
-            return RequestInfo{request, false, GetTotalValidUhfRxCodewordsRequestPayloadLength, GetTotalValidUhfRxCodewordsResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::GET_TOTAL_VALID_UHF_RX_CODEWORDS, ResponsePayloadLength::GET_TOTAL_VALID_UHF_RX_CODEWORDS);
 
         case RequestCode::GET_PL_TEMPERATURE:
-            return RequestInfo{request, false, GetPlTemperatureRequestPayloadLength, GetPlTemperatureResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::GET_PL_TEMPERATURE, ResponsePayloadLength::GET_PL_TEMPERATURE);
 
         case RequestCode::GET_OPERATING_MODE:
-            return RequestInfo{request, false, GetOperatingModeRequestPayloadLength, GetOperatingModeResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::GET_OPERATING_MODE, ResponsePayloadLength::GET_OPERATING_MODE);
 
         case RequestCode::GET_HOUSEKEEPING_PARAMETERS:
-            return RequestInfo{request, false, GetHousekeepingParametersRequestPayloadLength, GetHousekeepingParametersResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::GET_HOUSEKEEPING_PARAMETERS, ResponsePayloadLength::GET_HOUSEKEEPING_PARAMETERS);
 
         case RequestCode::GET_ALL_PARAMETERS:
-            return RequestInfo{request, false, GetAllParametersRequestPayloadLength, GetAllParametersResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::GET_ALL_PARAMETERS, ResponsePayloadLength::GET_ALL_PARAMETERS);
 
         case RequestCode::RESET_UHF_TX_CHAIN:
-            return RequestInfo{request, false, ResetUhfTxChainRequestPayloadLength, ResetUhfTxChainResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::RESET_UHF_TX_CHAIN, ResponsePayloadLength::RESET_UHF_TX_CHAIN);
 
         case RequestCode::RESET_SBAND_TX_CHAIN:
-            return RequestInfo{request, false, ResetSbandTxChainRequestPayloadLength, ResetSbandTxChainResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::RESET_SBAND_TX_CHAIN, ResponsePayloadLength::RESET_SBAND_TX_CHAIN);
 
         case RequestCode::RESET_UHF_RX_CHAIN:
-            return RequestInfo{request, false, ResetUhfRxChainRequestPayloadLength, ResetUhfRxChainResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::RESET_UHF_RX_CHAIN, ResponsePayloadLength::RESET_UHF_RX_CHAIN);
 
         case RequestCode::RESET_PL:
-            return RequestInfo{request, false, ResetPlRequestPayloadLength, ResetPlResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::RESET_PL, ResponsePayloadLength::RESET_PL);
 
         case RequestCode::SWITCH_OPERATING_MODE:
-            return RequestInfo{request, false, SwitchOperatingModeRequestPayloadLength, SwitchOperatingModeResponsePayloadLength};
+            return makeRequestInfo(request, false, RequestPayloadLength::SWITCH_OPERATING_MODE, ResponsePayloadLength::SWITCH_OPERATING_MODE);
 
         default:
             return RequestInfo{request, false, 0, 0, false};
@@ -198,6 +221,10 @@ private:
     static constexpr uint16_t PowerDelayMs = 500;
     static constexpr uint32_t PollingTimeoutMs = 10;
     static constexpr uint32_t DmaTimeoutMs = 20;   // TODO: MaxTransactionLength * 8 / SPI speed and also with a margin
+
+    SemaphoreHandle_t dmaSemaphore = nullptr;
+    StaticSemaphore_t dmaSemaphorebuffer{};
+
 
     /// The driver's own buffers: contiguous for the CRC and SPI transfers.
     etl::array<uint8_t, MaxTransactionLength> txBuffer{};
