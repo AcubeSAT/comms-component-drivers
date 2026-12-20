@@ -331,6 +331,9 @@ namespace INA3221 {
         /**
          * Get Bus and Shunt voltage measurement in uV, Current measurement in uA, and Power in mW of all channels
          *
+         * @note Each call compares the configuration and Mask/Enable registers with the config. A difference means that
+         *       the device has reset, for example after a brown-out, and the call runs setup() again. A reset is
+         *       visible only if the config differs from the power-on values of those registers.
          * @note In a single-shot mode, this triggers a conversion and waits for the conversion-ready flag. In a
          *       continuous mode, the first call after a configuration write waits for AVG full cycles.
          * @note Section 7.4.1 of SBOS576C describes averaging as a running filter. Each conversion moves the averaged
@@ -375,6 +378,16 @@ namespace INA3221 {
          */
         etl::expected<uint16_t, Error> getConfigRegister();
 
+        /**
+         * Returns the alert flags and clears them
+         *
+         * @note Every read of the Mask/Enable register clears the CF1-3, SF and WF1-3 flags (SBOS576C Table 8-34). The
+         *       driver keeps the flags that its own reads see until this call.
+         *
+         * @return The flags set since the last call, as MaskEnableMasks bits, or the I2C error
+         */
+        etl::expected<uint16_t, Error> getAlertFlags();
+
         INA3221(I2C_HandleTypeDef &hi2c, INA3221Config config, Error &error) :
                 hi2c(&hi2c), config(std::move(config)) {
             auto temporary = setup();
@@ -418,6 +431,21 @@ namespace INA3221 {
         static constexpr uint32_t MaxConversionTimePercent = 110;
 
         /**
+         * Mask/Enable bits that a read clears: CF1-3, SF and WF1-3
+         */
+        static constexpr uint16_t AlertFlagsMask = 0x03F8;
+
+        /**
+         * Configuration register bits that setup() writes, without RST and MODE
+         */
+        static constexpr uint16_t ConfigurationSettingsMask = 0x7FF8;
+
+        /**
+         * Mask/Enable bits that setup() writes: SCC1-3, WEN and CEN
+         */
+        static constexpr uint16_t MaskEnableSettingsMask = 0x7C00;
+
+        /**
          * Writes two bytes in the given register via I2C
          *
          * @param address       Register address
@@ -443,6 +471,18 @@ namespace INA3221 {
         uint16_t configurationWord(OperatingMode operatingMode) const;
 
         /**
+         * @return The Mask/Enable register value from the config
+         */
+        uint16_t maskEnableWord() const;
+
+        /**
+         * Compares the configuration and Mask/Enable registers with the config. A difference clears the configured flag.
+         *
+         * @return The I2C error
+         */
+        etl::expected<void, Error> checkForReset();
+
+        /**
          * @return Duration in us of one single-shot conversion of the enabled channels and signals
          */
         uint32_t conversionTimeUs() const;
@@ -466,5 +506,10 @@ namespace INA3221 {
          * true from a configuration write until getMeasurement() has waited for a conversion
          */
         bool awaitingConversion = false;
+
+        /**
+         * Alert flags that reads of the Mask/Enable register have seen since the last getAlertFlags() call
+         */
+        uint16_t latchedAlertFlags = 0;
     };
 }

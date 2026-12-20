@@ -1,6 +1,7 @@
 #include "ina3221.hpp"
 #include "FreeRTOS.h"
 #include "task.h"
+#include "I2CRegister.hpp"
 
 namespace INA3221 {
 
@@ -19,11 +20,8 @@ namespace INA3221 {
     }
 
     etl::expected<void, Error> INA3221::i2cWrite(Register address, uint16_t value) {
-        etl::array<uint8_t, 3> buffer{to_underlying(address),
-                                      static_cast<uint8_t>(value >> 8),
-                                      static_cast<uint8_t>(value & 0x00FF)};
-
-        if (HAL_I2C_Master_Transmit(hi2c, to_underlying(config.address) << 1, buffer.data(), 3, MaxTimeoutDelay) != HAL_OK) {
+        if (auto result = I2CRegister::write(hi2c, to_underlying(config.address) << 1, to_underlying(address), value,
+                                             MaxTimeoutDelay); not result.has_value()) {
             return etl::unexpected(Error::I2C_FAILURE);
         }
 
@@ -31,23 +29,29 @@ namespace INA3221 {
     }
 
     etl::expected<uint16_t, Error> INA3221::i2cRead(Register address) {
-        uint8_t buffer[2];
-        auto regAddress = to_underlying(address);
-
-        if (HAL_I2C_Master_Transmit(hi2c, to_underlying(config.address) << 1, &regAddress, 1, MaxTimeoutDelay) != HAL_OK) {
+        auto result = I2CRegister::read(hi2c, to_underlying(config.address) << 1, to_underlying(address), MaxTimeoutDelay);
+        if (not result.has_value()) {
             return etl::unexpected(Error::I2C_FAILURE);
         }
 
-        if (HAL_I2C_Master_Receive(hi2c, to_underlying(config.address) << 1, buffer, 2, MaxTimeoutDelay) != HAL_OK) {
-            return etl::unexpected(Error::I2C_FAILURE);
+        if (address == Register::MASKE) {
+            latchedAlertFlags |= result.value() & AlertFlagsMask;
         }
-
-        uint16_t received = (static_cast<uint16_t>(buffer[0]) << 8) | static_cast<uint16_t>(buffer[1]);
-        return received;
+        return result.value();
     }
 
     etl::expected<uint16_t, Error> INA3221::getConfigRegister() {
         return i2cRead(Register::CONFG);
+    }
+
+    etl::expected<uint16_t, Error> INA3221::getAlertFlags() {
+        if (auto result = i2cRead(Register::MASKE); not result.has_value()) {
+            return etl::unexpected(result.error());
+        }
+
+        const uint16_t flags = latchedAlertFlags;
+        latchedAlertFlags = 0;
+        return flags;
     }
 
     uint16_t INA3221::configurationWord(OperatingMode operatingMode) const {
@@ -55,6 +59,30 @@ namespace INA3221 {
                 (config.enableChannel[0] << 14) | (config.enableChannel[1] << 13) | (config.enableChannel[2] << 12) |
                 (to_underlying(config.averagingMode) << 9) | (to_underlying(config.busVoltageTime) << 6) |
                 (to_underlying(config.shuntVoltageTime) << 3) | to_underlying(operatingMode));
+    }
+
+    uint16_t INA3221::maskEnableWord() const {
+        return static_cast<uint16_t>(
+                (config.summationChannelControl[0] << 14) | (config.summationChannelControl[1] << 13) |
+                (config.summationChannelControl[2] << 12) | (config.enableWarnings << 11) | (config.enableCritical << 10));
+    }
+
+    etl::expected<void, Error> INA3221::checkForReset() {
+        auto configuration = i2cRead(Register::CONFG);
+        if (not configuration.has_value()) {
+            return etl::unexpected(configuration.error());
+        }
+        auto maskEnable = i2cRead(Register::MASKE);
+        if (not maskEnable.has_value()) {
+            return etl::unexpected(maskEnable.error());
+        }
+
+        if ((configuration.value() & ConfigurationSettingsMask) !=
+            (configurationWord(config.operatingMode) & ConfigurationSettingsMask) or
+            (maskEnable.value() & MaskEnableSettingsMask) != maskEnableWord()) {
+            configured = false;
+        }
+        return {};
     }
 
     etl::expected<void, Error> INA3221::changeOperatingMode(OperatingMode operatingMode) {
@@ -133,6 +161,12 @@ namespace INA3221 {
     }
 
     etl::expected<ChannelMeasurement, Error> INA3221::getMeasurement() {
+        if (configured) {
+            if (auto result = checkForReset(); not result.has_value()) {
+                return etl::unexpected(result.error());
+            }
+        }
+
         if (not configured) {
             if (auto result = setup(); not result.has_value()) {
                 return etl::unexpected(result.error());
@@ -280,10 +314,7 @@ namespace INA3221 {
             if (not error.has_value()) { return error; }
         }
 
-        error = i2cWrite(Register::MASKE,
-                         (config.summationChannelControl[0] << 14) | (config.summationChannelControl[1] << 13)
-                         | (config.summationChannelControl[2] << 12) | (config.enableWarnings << 11) |
-                         (config.enableCritical << 10));
+        error = i2cWrite(Register::MASKE, maskEnableWord());
         if (not error.has_value()) { return error; }
 
         configured = true;
