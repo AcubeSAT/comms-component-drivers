@@ -162,7 +162,7 @@ namespace INA3221 {
     };
 
     /**
-     * Operating mode of INA3211. The main three modes are:
+     * Operating mode of INA3221. The main three modes are:
      *  - Power down: Turns off the current drawn to reduce power consumption. Switching from power-down
      *  mode takes approximately 40 us. I2C communication is still enabled while in this mode
      *  - Single shot: Measurements are taken only whenever this register is written and set to single shot mode
@@ -192,10 +192,10 @@ namespace INA3221 {
         /// Determines which shunt voltage measurement channels are enabled to fill the Shunt-Voltage Sum register
         etl::array<bool, 3> summationChannelControl{true, true, true};
 
-        /// Warning alerts enabled
+        /** Latches the Warning alert pin (WEN) */
         bool enableWarnings = true;
 
-        /// Critical alerts enabled
+        /** Latches the Critical alert pin (CEN) */
         bool enableCritical = true;
 
         /// Determines which of the 3 channels are enabled
@@ -219,7 +219,7 @@ namespace INA3221 {
         ConversionTime shuntVoltageTime = ConversionTime::V_1_1_MS;
 
         /**
-         * Select mode operation of INNA3211. The main three modes are:
+         * Select mode operation of INA3221. The main three modes are:
          * - Power down: Turns off the current drawn to reduce power consumption. Switching from power-down
          * mode takes approximately 40 us. I2C communication is still enabled while in this mode
          * - Single shot: Measurements are taken only whenever this register is written and set to single shot mode
@@ -264,12 +264,11 @@ namespace INA3221 {
         etl::expected<void, Error> chipReset();
 
         /**
-         * Triggers a measurement of bus or shunt voltage for the active channels. Note that the driver halts until we
-         * get a valid reading or an alert is raised.
+         * Writes the operating mode to the configuration register and stores it in the config.
          *
          * If the mode is set to continuous, values will be updated periodically depending on the samples and conversion
          * time set. For single-shot mode, a measurement will be taken only once and the register will need to be
-         * re-written in order to get a new measurements
+         * re-written in order to get new measurements
          */
         etl::expected<void, Error> changeOperatingMode(OperatingMode operatingMode);
 
@@ -289,14 +288,14 @@ namespace INA3221 {
         bool singleShot() const;
 
         /**
-         * @return true if the current operating mode is kj, false otherwise
+         * @return true if the current operating mode is a power-down mode, false otherwise
          */
         bool powerDown() const;
 
         /**
          * Get Bus and Shunt voltage measurement in uV, Current measurement in uA, and Power in mW of all channels
          *
-         * @return pair of measurement; first is the bus voltage and second the shunt voltage
+         * @return Shunt voltages, bus voltages, currents and powers of the enabled channels, in this order
          */
         etl::expected<ChannelMeasurement, Error> getMeasurement();
 
@@ -304,7 +303,7 @@ namespace INA3221 {
          * Get channel shunt voltage
          *
          * @param channel channel identification number, from 0 to 2 corresponding to channels 1 to 3 respectively
-         * @return the bus voltage of the channel in uV
+         * @return the shunt voltage of the channel in uV
          */
         etl::expected<int32_t, Error> getShuntVoltage(uint8_t channel);
 

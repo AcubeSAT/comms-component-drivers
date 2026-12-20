@@ -91,10 +91,8 @@ namespace INA3221 {
 
     etl::expected<ChannelMeasurement, Error> INA3221::getMeasurement() {
         if (singleShot() || powerDown()) {
-            // trigger measurement when on single shot mode
             changeOperatingMode(config.operatingMode);
 
-            // wait for conversion time
             TickType_t ticksToConversion = 0;
             if (shuntEnabled()) {
                 ticksToConversion = etl::max(ticksToConversion,
@@ -106,7 +104,6 @@ namespace INA3221 {
             }
             vTaskDelay(ticksToConversion);
 
-            // poll conversion bit until ready or conversion time has passed for a second time
             auto initialTickCount = xTaskGetTickCount();
             while (xTaskGetTickCount() - initialTickCount < ticksToConversion) {
                 auto maskeValue = i2cRead(Register::MASKE);
