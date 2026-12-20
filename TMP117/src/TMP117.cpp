@@ -1,260 +1,265 @@
 #include "TMP117.hpp"
-
-#include <ina3221.hpp>
-
-#include  "FreeRTOS.h"
+#include "FreeRTOS.h"
 #include "task.h"
 
 namespace TMP117 {
-    etl::pair<Error, std::optional<uint16_t>> TMP117::readRegister(RegisterAddress targetRegister) {
-        uint8_t target_reg = static_cast<uint8_t>(targetRegister);
-        uint8_t buf[2];
-
-        if (HAL_I2C_Master_Transmit(&hi2c1, i2cSlaveAddress, &target_reg, 1, MaxTimeoutDelay) != HAL_OK) {
-            return etl::make_pair(Error::Timeout, NULL);
+    etl::expected<TMP117, Error> TMP117::createTMP117(I2C_HandleTypeDef* hi2c, const Config &config, I2CAddress address) {
+        auto tmp117 = TMP117(hi2c, config, address);
+        if (const auto writeResult = tmp117.setConfiguration(); !writeResult) {
+            return etl::unexpected(writeResult.error());
         }
-
-        if (HAL_I2C_Master_Receive(&hi2c1, i2cSlaveAddress, buf, 2, MaxTimeoutDelay) != HAL_OK) {
-            return etl::make_pair(Error::Timeout, NULL);
-        }
-
-        return etl::make_pair(Error::NoErrors, ((static_cast<uint16_t>(buf[0]) << 8) | static_cast<uint16_t>(buf[1])));
+        return tmp117;
     }
 
-    Error TMP117::writeRegister(RegisterAddress targetRegister, uint16_t value) {
-        uint8_t buf[] = {static_cast<uint8_t>(targetRegister), static_cast<uint8_t>((value >> 8) & 0xFF),
-                         static_cast<uint8_t>((value & 0xFF))};
-
-        if (HAL_I2C_Master_Transmit(&hi2c1, i2cSlaveAddress, buf, 3, MaxTimeoutDelay) != HAL_OK) {
-            return Error::Timeout;
-        }
-        return Error::NoErrors;
-    }
-
-    Error TMP117::writeEEPROM(uint8_t eepromRegister, uint16_t value) {
-        if (eepromRegister > 3 || eepromRegister < 1) { return Error::InvalidEEPROM; }
-        // Unlock EEPROM
-        Error error;
-        error = TMP117::writeRegister(RegisterAddress::EEPROMUnlock, 0x8000);
-        if (error != Error::NoErrors) { return error; }
-
-        uint16_t timeoutCounter = MaxTimeoutDelay;
-        bool unlocked = false;
-
-        while (timeoutCounter > 0) {
-            HAL_Delay(7); // Initial 7 ms wait
-            timeoutCounter -= 7; // Rough estimation of elapsed ms
-            auto[error, reg] = TMP117::readRegister(RegisterAddress::EEPROMUnlock);
-            // Check if EEPROM is still busy
-            if (!(reg.value() & 0x4000)) {
-                // If it's finished abort and start writing
-                unlocked = true;
-                break;
+    etl::expected<float, Error> TMP117::getTemperature() const {
+        if (const ConversionMode mode = config.conversionMode;
+            mode == ConversionMode::Continuous || mode == ConversionMode::ContinuousRed
+        ) {
+            const auto readTemperatureResult =
+                readRegister(RegisterAddress::TemperatureRegister);
+            if (!readTemperatureResult) {
+                return etl::unexpected(readTemperatureResult.error());
             }
+            return convertToTemperature(readTemperatureResult.value()) + config.calibrationOffset;
         }
 
-        //Ensure that EEPROM is unlocked
-        if (!unlocked) {return Error::Timeout;}
-
-        if (eepromRegister == 1) {
-            error = TMP117::writeRegister(RegisterAddress::EEPROM1, value);
-            if (error!=NoErrors) {return error;}
-        }
-        if (eepromRegister == 2) {
-            error = TMP117::writeRegister(RegisterAddress::EEPROM2, value);
-            if (error!=NoErrors) {return error;}
-        }
-        if (eepromRegister == 3) {
-            error = TMP117::writeRegister(RegisterAddress::EEPROM3, value);
-            if (error!=NoErrors) {return error;}
+        const auto readConfigResult = readRegister(RegisterAddress::ConfigurationRegister);
+        if (!readConfigResult) {
+            return etl::unexpected(readConfigResult.error());
         }
 
-        //The datasheet states that an I2C general call reset is required in order to have the values actually written
-        //to the EEPROM.However,such an action would affect every device on the I2C bus,so a software reset is tried
-        //instead
+        if (const auto writeResult = writeRegister(
+            RegisterAddress::ConfigurationRegister,
+            readConfigResult.value() & 0xC00
+        ); !writeResult) {
+            return etl::unexpected(writeResult.error());
+        }
 
-        // Software reset
-        etl::pair<Error,std::optional<uint16_t>> currentVal = readRegister(RegisterAddress::ConfigurationRegister);
-        if (currentVal.first!=NoErrors) { return currentVal.first; }
-        error = writeRegister(RegisterAddress::ConfigurationRegister, currentVal.second.value() | 0x2);
-        if (error!=NoErrors) { return error; }
+        auto dataReadyResult = isDataReady();
+        uint8_t msElapsed = 0;
+        while (dataReadyResult && !dataReadyResult.value() && msElapsed < MaxTimeoutDelay) {
+            vTaskDelay(pdMS_TO_TICKS(7));
+            msElapsed += 7;
+            dataReadyResult = isDataReady();
+        }
 
-        // Wait at least 2 ms
-        HAL_Delay(3);
+        if (!dataReadyResult) {
+            return etl::unexpected(dataReadyResult.error());
+        }
+        if (!dataReadyResult.value()) {
+            return etl::unexpected(Error::Timeout);
+        }
 
-        // Lock the EEPROM (a general call reset would have performed this automatically)
-        currentVal = readRegister(RegisterAddress::EEPROMUnlock);
-        if (currentVal.first!=NoErrors) { return currentVal.first; }
-        error = writeRegister(RegisterAddress::EEPROMUnlock, currentVal.second.value() & 0x7FF);
-        if (error != Error::NoErrors) { return error; }
-
-        // Reconfigure in order to ensure that settings did not get affected
-        configure();
-
-        return Error::NoErrors;
+        const auto readTemperatureResult = readRegister(RegisterAddress::TemperatureRegister);
+        if (!readTemperatureResult) {
+            return etl::unexpected(readTemperatureResult.error());
+        }
+        return convertToTemperature(readTemperatureResult.value()) + config.calibrationOffset;
     }
 
-    etl::pair<Error, std::optional<uint16_t>> TMP117::readEEPROM(uint8_t eepromRegister) {
-        if (eepromRegister > 3 || eepromRegister < 1) { return etl::make_pair(Error::InvalidEEPROM, NULL); }
+    etl::expected<void, Error> TMP117::setConfiguration() const {
+        const auto calibrationResult = convertFromTemperature(config.calibrationOffset);
+        if (!calibrationResult) {
+            return etl::unexpected(calibrationResult.error());
+        }
+        if (const auto writeResult = writeRegister(
+            RegisterAddress::TemperatureOffset,
+            calibrationResult.value()
+        ); !writeResult) {
+            return etl::unexpected(writeResult.error());
+        }
 
-        if (eepromRegister == 1) {
-            auto[error, reg] = TMP117::readRegister(RegisterAddress::EEPROM1);
-            return etl::make_pair(error, reg.value());
+        const auto highLimitResult = convertFromTemperature(config.highLimit);
+        if (!highLimitResult) {
+            return etl::unexpected(highLimitResult.error());
         }
-        if (eepromRegister == 2) {
-            auto[error, reg] = TMP117::readRegister(RegisterAddress::EEPROM2);
-            return etl::make_pair(error, reg.value());
+        if (const auto writeResult = writeRegister(
+            RegisterAddress::TemperatureOffset,
+            highLimitResult.value()
+        ); !writeResult) {
+            return etl::unexpected(writeResult.error());
         }
-        if (eepromRegister == 3) {
-            auto[error, reg] = TMP117::readRegister(RegisterAddress::EEPROM3);
-            return etl::make_pair(error, reg.value());
+
+        const auto lowLimitResult = convertFromTemperature(config.highLimit);
+        if (!lowLimitResult) {
+            return etl::unexpected(lowLimitResult.error());
         }
+        if (const auto writeResult = writeRegister(
+            RegisterAddress::TemperatureOffset,
+            lowLimitResult.value()
+        ); !writeResult) {
+            return etl::unexpected(writeResult.error());
+        }
+
+        const uint16_t configData =
+            (static_cast<uint16_t>(config.conversionMode) << 10) |
+            (static_cast<uint16_t>(config.conversionCycle) << 7) |
+            (static_cast<uint16_t>(config.averaging) << 5) |
+            (static_cast<uint16_t>(config.thermalAlert) << 4) |
+            (static_cast<uint16_t>(config.alertPolarity) << 3) |
+            (static_cast<uint16_t>(config.drAlert) << 2);
+
+        if (const auto writeResult = writeRegister(
+            RegisterAddress::ConfigurationRegister,
+            configData
+        ); !writeResult) {
+            return etl::unexpected(writeResult.error());
+        }
+        return {};
     }
 
+    etl::expected<uint16_t, Error> TMP117::readRegister(RegisterAddress addr) const {
+        if (const Error err = handleHALStatus(
+            HAL_I2C_Master_Transmit(
+                hi2c,
+                static_cast<uint16_t>(i2cSlaveAddress),
+                reinterpret_cast<uint8_t*>(&addr),
+                1,
+                MaxTimeoutDelay
+            )
+        ); err != Error::NoError) {
+            return etl::unexpected(err);
+        }
 
-    float TMP117::convertTemperature(uint16_t temp) {
-        return static_cast<int16_t>(temp) * temperaturePrecision;
+        uint8_t pData[2];
+        if (const Error err = handleHALStatus(
+            HAL_I2C_Master_Receive(
+                hi2c,
+                static_cast<uint16_t>(i2cSlaveAddress),
+                pData,
+                2,
+                MaxTimeoutDelay
+            )
+        ); err != Error::NoError) {
+            return etl::unexpected(err);
+        }
+
+        return (static_cast<uint16_t>(pData[0]) >> 8) | static_cast<uint16_t>(pData[1]);
     }
 
-    etl::pair<Error, uint16_t> TMP117::getRevNumber() {
-        auto[error, reg] = readRegister(RegisterAddress::IDRegister);
+    etl::expected<void, Error> TMP117::writeRegister(const RegisterAddress addr, const uint16_t data) const {
+        uint8_t pData[] = {
+            static_cast<uint8_t>(addr),
+            static_cast<uint8_t>((data >> 8) & 0xFF),
+            static_cast<uint8_t>(data & 0xFF)
+        };
 
-        if (error != NoErrors) {
-            return etl::make_pair(error, NULL);
+        if (const Error err = handleHALStatus(
+            HAL_I2C_Master_Transmit(
+                hi2c,
+                static_cast<uint16_t>(i2cSlaveAddress),
+                pData,
+                3,
+                MaxTimeoutDelay
+            )
+        ); err != Error::NoError) {
+            return etl::unexpected(err);
         }
-
-        return etl::make_pair(Error::NoErrors, (reg.value() >> 12) & 0xF);
+        return {};
     }
 
-    etl::pair<Error, std::optional<float>> TMP117::setCalibrationOffset(float calibration) {
-        if ((calibration > MaxAbsoluteCalibrationOffset) || (calibration < -MaxAbsoluteCalibrationOffset)) {
-            return etl::make_pair(Error::InvalidCalibrationOffset, NULL);
+    etl::expected<void, Error> TMP117::writeEEPROM(const RegisterAddress addr, const uint16_t data) const {
+        if (!(
+            addr == RegisterAddress::EEPROM1 ||
+            addr == RegisterAddress::EEPROM2 ||
+            addr == RegisterAddress::EEPROM3
+        )) {
+            return etl::unexpected(Error::InvalidEEPROM);
         }
 
-        Error error;
-
-        if (calibration >= 0) {
-            error = TMP117::writeRegister(RegisterAddress::TemperatureOffset,
-                                          static_cast<uint16_t>(calibration / temperaturePrecision));
-            return etl::make_pair(error, NULL);
-        } else {
-            error = TMP117::writeRegister(RegisterAddress::TemperatureOffset,
-                                          ~(static_cast<uint16_t>(-calibration / temperaturePrecision)) + 1);
-            return etl::make_pair(error, NULL);
+        if (const auto writeResult = writeRegister(
+            RegisterAddress::EEPROMUnlock,
+            0x8000
+        ); !writeResult) {
+            return etl::unexpected(writeResult.error());
         }
+
+        if (const auto writeResult = writeRegister(
+            addr,
+            data
+        ); !writeResult) {
+            return etl::unexpected(writeResult.error());
+        }
+
+        auto busyResult = isBusyEEPROM();
+        uint8_t msElapsed = 0;
+        while (busyResult && busyResult.value() && msElapsed < MaxTimeoutDelay) {
+            vTaskDelay(pdMS_TO_TICKS(7));
+            msElapsed += 7;
+            busyResult = isBusyEEPROM();
+        }
+
+        if (!busyResult) {
+            return etl::unexpected(busyResult.error());
+        }
+        if (busyResult.value()) {
+            return etl::unexpected(Error::Timeout);
+        }
+
+        return softReset();
     }
 
-    etl::pair<Error, float> TMP117::getCalibrationOffset() {
-        auto[error, reg] = readRegister(RegisterAddress::TemperatureOffset);
-
-        if (error != NoErrors) {
-            return etl::make_pair(error, NULL);
+    etl::expected<bool, Error> TMP117::isBusyEEPROM() const {
+        const auto readUnlockResult = readRegister(RegisterAddress::EEPROMUnlock);
+        if (!readUnlockResult) {
+            return etl::unexpected(readUnlockResult.error());
         }
-
-        if (reg.value() & 0x8000) {
-            return etl::make_pair(NoErrors, static_cast<float>(static_cast<int16_t>(reg.value())) * temperaturePrecision);
-        } else {
-            return etl::make_pair(NoErrors, static_cast<float>(reg.value()) * temperaturePrecision);
-        }
+        return (readUnlockResult.value() & 0x4000) >> 14;
     }
 
-
-    etl::pair<Error, float> TMP117::getTemperature() {
-
-        auto offset = getCalibrationOffset();
-
-        if (offset.first != NoErrors) {
-            return etl::make_pair(offset.first, NULL);
+    etl::expected<void, Error> TMP117::softReset() const {
+        const auto readConfigResult = readRegister(RegisterAddress::ConfigurationRegister);
+        if (!readConfigResult) {
+            return etl::unexpected(readConfigResult.error());
+        }
+        if (const auto writeResult = writeRegister(
+            RegisterAddress::ConfigurationRegister,
+            readConfigResult.value() | 0x2
+        ); !writeResult) {
+            return etl::unexpected(writeResult.error());
         }
 
-        float temperatureOffset = offset.second;
+        vTaskDelay(pdMS_TO_TICKS(3));
 
-        auto[error, reg] = readRegister(RegisterAddress::ConfigurationRegister);
-
-        if (error != NoErrors) {
-            return etl::make_pair(error, NULL);
+        const auto readUnlockResult = readRegister(RegisterAddress::EEPROMUnlock);
+        if (!readUnlockResult) {
+            return etl::unexpected(readUnlockResult.error());
         }
-
-        // Continuous mode
-        if (((reg.value() >> 10) & 0x3) == 0x0 || ((reg.value() >> 10) & 0x3) == 0x2) {
-            auto[error, reg] = readRegister(RegisterAddress::TemperatureRegister);
-            if (error != NoErrors) {
-                return etl::make_pair(error, NULL);
-            }
-
-            return etl::make_pair(
-                    NoErrors,
-                    convertTemperature(reg.value()) + temperatureOffset
-            );
-        }
-
-        // One-shot mode or Shut-down mode
-        if (const uint16_t mode = (reg.value() >> 10) & 0x3; mode == 0x3 || mode == 0x1) {
-            // Set MOD[1:0] bits to 11,in order initiate one-shot conversion
-            auto[error, config] = readRegister(RegisterAddress::ConfigurationRegister);
-            if (error != NoErrors){
-                return etl::make_pair(error, NULL);
-            }
-
-            error = TMP117::writeRegister(RegisterAddress::ConfigurationRegister, config.value() & 0xC00);
-
-            // One-shot ongoing but data not ready yet
-            uint16_t timeout = MaxTimeoutDelay;
-
-            while (timeout > 0) {
-                #if defined(INC_FREERTOS_H)
-                    vTaskDelay(pdMS_TO_TICKS(7));
-                #else
-                    HAL_Delay(7);
-                #endif
-                timeout -= TimeoutWait;
-                auto [error, reg] = readRegister(RegisterAddress::ConfigurationRegister);
-                if (error != NoErrors) {
-                    return etl::make_pair(error, NULL);
-                }
-
-                // check data ready flag
-                if (reg.value() & 0x2000) {
-                    auto [error, reg] = readRegister(RegisterAddress::TemperatureRegister);
-                    if (error != NoErrors) {
-                        return etl::make_pair(error, NULL);
-                    }
-
-                    return etl::make_pair(
-                            NoErrors,
-                            convertTemperature(reg.value()) + temperatureOffset
-                    );
-                }
-            }
-        }
-
-        return etl::make_pair(
-                Timeout,
-                NULL
+        return writeRegister(
+            RegisterAddress::EEPROMUnlock,
+            readUnlockResult.value() & 0x7FFF
         );
     }
 
-    etl::pair<Error, uint16_t> TMP117::getDeviceID() {
-        auto[error, reg] = readRegister(RegisterAddress::IDRegister);
-
-        if (error != NoErrors) {
-            return etl::make_pair(error, NULL);
+    etl::expected<bool, Error> TMP117::isDataReady() const {
+        const auto readConfigResult = readRegister(RegisterAddress::ConfigurationRegister);
+        if (!readConfigResult) {
+            return etl::unexpected(readConfigResult.error());
         }
-
-        return etl::make_pair(Error::NoErrors, reg.value() & 0xFFF);
+        return readConfigResult.value() & 0x2000;
     }
 
-    Error TMP117::configure() {
-        auto [offsetCalibrationError,val] = setCalibrationOffset(configuration.temperatureOffset);
-        if (offsetCalibrationError != NoErrors) { return offsetCalibrationError; }
+    float TMP117::convertToTemperature(const uint16_t temp) {
+        return static_cast<float>(temp) * TemperaturePrecision;
+    }
 
-        uint16_t config =
-                (static_cast<uint16_t>(configuration.conversionMode) << 10) |
-                ((configuration.cycleTime & 0x7) << 7) |
-                (static_cast<uint16_t>(configuration.averaging) << 5) |
-                (configuration.thermalAlert << 4) |
-                (configuration.polarityAlert << 3) |
-                (configuration.drAlert << 2);
-        return writeRegister(RegisterAddress::ConfigurationRegister, config);
+    etl::expected<uint16_t, Error> TMP117::convertFromTemperature(const float temp) {
+        if (temp > MaxAbsoluteTemperature ||
+            temp < -MaxAbsoluteTemperature
+        ) {
+            return etl::unexpected(Error::InvalidCalibrationOffset);
+        }
+
+        if (temp >= 0) {
+            return static_cast<int16_t>(temp / TemperaturePrecision);
+        }
+        return static_cast<int16_t>(-temp / TemperaturePrecision + 1);
+    }
+
+    Error TMP117::handleHALStatus(const uint8_t status) {
+        if (status == HAL_ERROR || status == HAL_BUSY || status == HAL_TIMEOUT) {
+            return Error::Timeout;
+        }
+        return Error::NoError;
     }
 }
