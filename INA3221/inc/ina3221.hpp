@@ -101,6 +101,12 @@ namespace INA3221 {
         NO_ERRORS = 0,
         I2C_FAILURE,
         INVALID_STATE,
+        /** The conversion-ready flag stayed clear for more than twice the cycle time multiplied by the averages */
+        CONVERSION_TIMEOUT,
+        /** A limit or the shunt resistance in the configuration is out of range */
+        CONFIG_OUT_OF_RANGE,
+        /** The channel number is above 2 */
+        INVALID_CHANNEL,
     };
 
     /// The number of voltage samples that are averaged together
@@ -138,6 +144,20 @@ namespace INA3221 {
     /// Array to accommodate conversion Times in us
     constexpr etl::array<uint32_t, 8> conversionTimeArray{140, 204, 332, 588, 1100, 2116, 4156, 8244};
 
+    /**
+     * Number of averaged samples for each AveragingMode value
+     */
+    constexpr etl::array<uint32_t, 8> averagingArray{1, 4, 16, 64, 128, 256, 512, 1024};
+
+    /**
+     * Power-on values of the limit registers in uV (SBOS576C Table 8-1). The alert limits sit at positive full scale.
+     * That value keeps the alerts inactive.
+     */
+    constexpr int32_t AlertLimitReset = 163800;
+    constexpr int32_t ShuntVoltageSumLimitReset = 655320;
+    constexpr int32_t PowerValidUpperReset = 10000000;
+    constexpr int32_t PowerValidLowerReset = 9000000;
+
     enum class MaskEnableMasks : uint16_t {
         /// conversion ready flag
         CVRF = 0x0001,
@@ -146,19 +166,19 @@ namespace INA3221 {
         /// power-valid alert flag
         PVF = 0x0004,
         /// warning alert flag, channel 1
-        WF1 = 0x0008,
+        WF1 = 0x0020,
         /// warning alert flag, channel 2
         WF2 = 0x0010,
         /// warning alert flag, channel 3
-        WF3 = 0x0020,
+        WF3 = 0x0008,
         /// summation flag
         SF = 0x0040,
         /// critical alert flag, channel 1
-        CF1 = 0x0080,
+        CF1 = 0x0200,
         /// critical alert flag, channel 2
         CF2 = 0x0100,
         /// critical alert flag, channel 3
-        CF3 = 0x0200,
+        CF3 = 0x0080,
     };
 
     /**
@@ -232,39 +252,55 @@ namespace INA3221 {
          */
         OperatingMode operatingMode = OperatingMode::SHUNT_BUS_VOLTAGE_CONT;
 
-        /// Shunt voltage threshold for critical and warning alert for channel1 [uV]
-        VoltageThreshold threshold1;
+        /** Shunt voltage threshold for critical and warning alert for channel1 [uV] */
+        VoltageThreshold threshold1{AlertLimitReset, AlertLimitReset};
 
-        /// Shunt voltage threshold for critical and warning alert for channel2 [uV]
-        VoltageThreshold threshold2;
+        /** Shunt voltage threshold for critical and warning alert for channel2 [uV] */
+        VoltageThreshold threshold2{AlertLimitReset, AlertLimitReset};
 
-        /// Shunt voltage threshold for critical and warning alert for channel3 [uV]
-        VoltageThreshold threshold3;
+        /** Shunt voltage threshold for critical and warning alert for channel3 [uV] */
+        VoltageThreshold threshold3{AlertLimitReset, AlertLimitReset};
 
-        /// Shunt voltage sum limit [uV]
-        int32_t shuntVoltageSumLimit;
+        /** Shunt voltage sum limit [uV], from 0 to 655320. A negative limit would assert the alert at zero current. */
+        int32_t shuntVoltageSumLimit = ShuntVoltageSumLimitReset;
 
-        /// Upper limit of power-valid [uV]
-        int32_t powerValidUpper;
+        /** Upper limit of power-valid [uV], from 0 to 32760000. The register sign bit is read-only. */
+        int32_t powerValidUpper = PowerValidUpperReset;
 
-        /// Lower limit of power-valid [uV]
-        int32_t powerValidLower;
+        /** Lower limit of power-valid [uV], from 0 to 32760000. The register sign bit is read-only. */
+        int32_t powerValidLower = PowerValidLowerReset;
+
+        /** Address of the device, set by the A0 pin connection */
+        I2CAddress address = I2CAddress::ADDRESS1;
+
+        /**
+         * Shunt resistance in uOhm, the same for all channels. setup() rejects values below 77 uOhm, because the
+         * full-scale current in uA would overflow int32_t.
+         */
+        uint32_t shuntResistance = 10000;
     };
 
     class INA3221 {
     public:
         /**
-         * Sets the config register as per the passed config
+         * Writes the configuration register, the limit registers and the Mask/Enable register from the config
+         *
+         * @note A configuration write right after power-up or a reset disables the timing-control alert
+         *       (SBOS576C 7.3.2.4). The driver does not use that alert.
+         *
+         * @return CONFIG_OUT_OF_RANGE before any write if a limit does not fit its register, the sum or a power-valid
+         *         limit is negative or the shunt resistance is too small, or the I2C error
          */
         etl::expected<void, Error> setup();
 
         /**
-         * Resets the chip
+         * Resets the chip and writes the config again
          */
         etl::expected<void, Error> chipReset();
 
         /**
-         * Writes the operating mode to the configuration register and stores it in the config.
+         * Writes the configuration register from the config with the given operating mode and stores the mode in the
+         * config.
          *
          * If the mode is set to continuous, values will be updated periodically depending on the samples and conversion
          * time set. For single-shot mode, a measurement will be taken only once and the register will need to be
@@ -295,7 +331,16 @@ namespace INA3221 {
         /**
          * Get Bus and Shunt voltage measurement in uV, Current measurement in uA, and Power in mW of all channels
          *
-         * @return Shunt voltages, bus voltages, currents and powers of the enabled channels, in this order
+         * @note In a single-shot mode, this triggers a conversion and waits for the conversion-ready flag. In a
+         *       continuous mode, the first call after a configuration write waits for AVG full cycles.
+         * @note Section 7.4.1 of SBOS576C describes averaging as a running filter. Each conversion moves the averaged
+         *       value by 1/AVG of the change, so the values need about AVG conversions to settle. Table 8-4 describes
+         *       AVG as a sample count. Both waits allow for both readings. Use AVG_1 for measurements that must
+         *       follow the input at once.
+         *
+         * @return Shunt voltages, bus voltages, currents and powers of the enabled channels, in this order. Current
+         *         needs shunt measurements. Power needs shunt and bus measurements. In a power-down mode, the result is
+         *         INVALID_STATE. If setup() has not completed, this calls it first and returns its error.
          */
         etl::expected<ChannelMeasurement, Error> getMeasurement();
 
@@ -303,7 +348,7 @@ namespace INA3221 {
          * Get channel shunt voltage
          *
          * @param channel channel identification number, from 0 to 2 corresponding to channels 1 to 3 respectively
-         * @return the shunt voltage of the channel in uV
+         * @return the shunt voltage of the channel in uV, or INVALID_CHANNEL for a channel above 2
          */
         etl::expected<int32_t, Error> getShuntVoltage(uint8_t channel);
 
@@ -311,7 +356,7 @@ namespace INA3221 {
          * Get channel bus voltage
          *
          * @param channel channel identification number, from 0 to 2 corresponding to channels 1 to 3 respectively
-         * @return the bus voltage of the channel in uV
+         * @return the bus voltage of the channel in uV, or INVALID_CHANNEL for a channel above 2
          */
         etl::expected<int32_t, Error> getBusVoltage(uint8_t channel);
 
@@ -331,7 +376,7 @@ namespace INA3221 {
         etl::expected<uint16_t, Error> getConfigRegister();
 
         INA3221(I2C_HandleTypeDef &hi2c, INA3221Config config, Error &error) :
-                hi2c(hi2c), config(std::move(config)) {
+                hi2c(&hi2c), config(std::move(config)) {
             auto temporary = setup();
             if (not temporary.has_value()) {
                 error = temporary.error();
@@ -341,19 +386,9 @@ namespace INA3221 {
     private:
 
         /**
-         * HAL I2C Handle
+         * HAL I2C handle of the bus. The caller owns the handle.
          */
-        I2C_HandleTypeDef hi2c;
-
-        /**
-         * I2C Bus Slave Address
-         */
-        static constexpr I2CAddress I2CSlaveAddress = I2CAddress::ADDRESS1;
-
-        /**
-         * Inverse of the shunt resistor value in Mhos, namely shunt conductance
-         */
-        static constexpr uint16_t ShuntConductance = 100;
+        I2C_HandleTypeDef* hi2c;
 
         /**
          * Shunt Voltage registers base unit in uV
@@ -369,6 +404,18 @@ namespace INA3221 {
          * Maximum delay until timeout in I2C read/write operation
          */
         static constexpr uint16_t MaxTimeoutDelay = 100;
+
+        /**
+         * Smallest shunt resistance in uOhm that keeps the full-scale current in uA within int32_t
+         */
+        static constexpr uint32_t MinShuntResistance = 77;
+
+        static constexpr int64_t MicroOhmPerOhm = 1000000;
+
+        /**
+         * Maximum conversion time as a percentage of the typical one (SBOS576C 6.5, tCONVERT)
+         */
+        static constexpr uint32_t MaxConversionTimePercent = 110;
 
         /**
          * Writes two bytes in the given register via I2C
@@ -388,15 +435,36 @@ namespace INA3221 {
         etl::expected<uint16_t, Error> i2cRead(Register address);
 
         /**
-         * Writes to a specific field of the register
-         * @param registerAddress       Register registerAddress
-         * @param value         Value to write to
-         * @param mask          Mask of the value
-         * @param shift         Shift bits - determines the register field to write to
-         * @return              Error status
+         * Builds the configuration register value from the config
+         *
+         * @param operatingMode Value for the MODE field
+         * @return              Configuration register value
          */
-        etl::expected<void, Error> writeRegisterField(Register registerAddress, uint16_t value, uint16_t mask, uint16_t shift);
+        uint16_t configurationWord(OperatingMode operatingMode) const;
+
+        /**
+         * @return Duration in us of one single-shot conversion of the enabled channels and signals
+         */
+        uint32_t conversionTimeUs() const;
+
+        /**
+         * Waits for one conversion cycle, then polls the conversion-ready flag once per cycle. It gives up when more than
+         * twice the cycle time multiplied by the averages has passed since the call.
+         *
+         * @return CONVERSION_TIMEOUT if the flag stays clear, or the I2C error
+         */
+        etl::expected<void, Error> waitForConversion();
 
         INA3221Config config;
+
+        /**
+         * true once setup() has written the whole config to the device
+         */
+        bool configured = false;
+
+        /**
+         * true from a configuration write until getMeasurement() has waited for a conversion
+         */
+        bool awaitingConversion = false;
     };
 }

@@ -4,12 +4,18 @@
 
 namespace INA3221 {
 
-    uint16_t voltageConversion(int32_t voltage, uint16_t base, uint16_t shift) {
-        if (voltage < 0) {
-            return (~(std::abs(voltage) / base << shift) + 1 & 0x7FFF) | 0x8000;
+    etl::expected<uint16_t, Error> voltageConversion(int32_t voltage, uint16_t base, uint16_t shift) {
+        const int32_t steps = voltage / base;
+        const int32_t fieldLimit = 1 << (15 - shift);
+        if (steps < -fieldLimit || steps >= fieldLimit) {
+            return etl::unexpected(Error::CONFIG_OUT_OF_RANGE);
         }
 
-        return (voltage / base << shift);
+        return static_cast<uint16_t>(steps * (1 << shift));
+    }
+
+    TickType_t ticksFromUs(uint32_t microseconds) {
+        return etl::max<TickType_t>(1, pdMS_TO_TICKS((microseconds + 999) / 1000));
     }
 
     etl::expected<void, Error> INA3221::i2cWrite(Register address, uint16_t value) {
@@ -17,7 +23,7 @@ namespace INA3221 {
                                       static_cast<uint8_t>(value >> 8),
                                       static_cast<uint8_t>(value & 0x00FF)};
 
-        if (HAL_I2C_Master_Transmit(&hi2c, to_underlying(I2CSlaveAddress) << 1, buffer.data(), 3, MaxTimeoutDelay) != HAL_OK) {
+        if (HAL_I2C_Master_Transmit(hi2c, to_underlying(config.address) << 1, buffer.data(), 3, MaxTimeoutDelay) != HAL_OK) {
             return etl::unexpected(Error::I2C_FAILURE);
         }
 
@@ -28,11 +34,11 @@ namespace INA3221 {
         uint8_t buffer[2];
         auto regAddress = to_underlying(address);
 
-        if (HAL_I2C_Master_Transmit(&hi2c, to_underlying(I2CSlaveAddress) << 1, &regAddress, 1, MaxTimeoutDelay) != HAL_OK) {
+        if (HAL_I2C_Master_Transmit(hi2c, to_underlying(config.address) << 1, &regAddress, 1, MaxTimeoutDelay) != HAL_OK) {
             return etl::unexpected(Error::I2C_FAILURE);
         }
 
-        if (HAL_I2C_Master_Receive(&hi2c, to_underlying(I2CSlaveAddress) << 1, buffer, 2, MaxTimeoutDelay) != HAL_OK) {
+        if (HAL_I2C_Master_Receive(hi2c, to_underlying(config.address) << 1, buffer, 2, MaxTimeoutDelay) != HAL_OK) {
             return etl::unexpected(Error::I2C_FAILURE);
         }
 
@@ -44,23 +50,20 @@ namespace INA3221 {
         return i2cRead(Register::CONFG);
     }
 
-    etl::expected<void, Error>
-    INA3221::writeRegisterField(Register registerAddress, uint16_t value, uint16_t mask, uint16_t shift) {
-        auto reg = i2cRead(registerAddress);
-        if (not reg.has_value()) {
-            return etl::unexpected(reg.error());
-        }
-
-        uint16_t val = (reg.value() & ~mask) | (value << shift);
-        return i2cWrite(registerAddress, val);
+    uint16_t INA3221::configurationWord(OperatingMode operatingMode) const {
+        return static_cast<uint16_t>(
+                (config.enableChannel[0] << 14) | (config.enableChannel[1] << 13) | (config.enableChannel[2] << 12) |
+                (to_underlying(config.averagingMode) << 9) | (to_underlying(config.busVoltageTime) << 6) |
+                (to_underlying(config.shuntVoltageTime) << 3) | to_underlying(operatingMode));
     }
 
     etl::expected<void, Error> INA3221::changeOperatingMode(OperatingMode operatingMode) {
-        if (auto err = writeRegisterField(Register::CONFG, to_underlying(operatingMode), 0x7, 0); !err.has_value()) {
+        if (auto err = i2cWrite(Register::CONFG, configurationWord(operatingMode)); !err.has_value()) {
             return err;
         }
 
         config.operatingMode = operatingMode;
+        awaitingConversion = true;
         return {};
     }
 
@@ -89,30 +92,73 @@ namespace INA3221 {
                config.operatingMode == OperatingMode::SHUNT_BUS_VOLTAGE_CONT;
     }
 
+    uint32_t INA3221::conversionTimeUs() const {
+        uint32_t channelTimeUs = 0;
+        if (shuntEnabled()) {
+            channelTimeUs += conversionTimeArray[to_underlying(config.shuntVoltageTime)];
+        }
+        if (busEnabled()) {
+            channelTimeUs += conversionTimeArray[to_underlying(config.busVoltageTime)];
+        }
+
+        uint32_t enabledChannels = 0;
+        for (const bool enabled : config.enableChannel) {
+            if (enabled) {
+                enabledChannels++;
+            }
+        }
+
+        return channelTimeUs * enabledChannels;
+    }
+
+    etl::expected<void, Error> INA3221::waitForConversion() {
+        const TickType_t cycleTicks = ticksFromUs(conversionTimeUs());
+        const TickType_t timeoutTicks = 2 * cycleTicks * averagingArray[to_underlying(config.averagingMode)];
+        const TickType_t startTick = xTaskGetTickCount();
+        vTaskDelay(cycleTicks);
+
+        while (true) {
+            auto maskEnable = i2cRead(Register::MASKE);
+            if (not maskEnable.has_value()) {
+                return etl::unexpected(maskEnable.error());
+            }
+            if (maskEnable.value() & to_underlying(MaskEnableMasks::CVRF)) {
+                return {};
+            }
+            if (xTaskGetTickCount() - startTick > timeoutTicks) {
+                return etl::unexpected(Error::CONVERSION_TIMEOUT);
+            }
+            vTaskDelay(cycleTicks);
+        }
+    }
+
     etl::expected<ChannelMeasurement, Error> INA3221::getMeasurement() {
-        if (singleShot() || powerDown()) {
-            changeOperatingMode(config.operatingMode);
-
-            TickType_t ticksToConversion = 0;
-            if (shuntEnabled()) {
-                ticksToConversion = etl::max(ticksToConversion,
-                                            pdMS_TO_TICKS(conversionTimeArray[to_underlying(config.shuntVoltageTime)] / 1000));
+        if (not configured) {
+            if (auto result = setup(); not result.has_value()) {
+                return etl::unexpected(result.error());
             }
-            if (busEnabled()) {
-                ticksToConversion = etl::max(ticksToConversion,
-                                            pdMS_TO_TICKS(conversionTimeArray[to_underlying(config.busVoltageTime)] / 1000));
-            }
-            vTaskDelay(ticksToConversion);
+        }
 
-            auto initialTickCount = xTaskGetTickCount();
-            while (xTaskGetTickCount() - initialTickCount < ticksToConversion) {
-                auto maskeValue = i2cRead(Register::MASKE);
-                if (not maskeValue.has_value()) {
-                    return etl::unexpected(maskeValue.error());
+        if (powerDown()) {
+            return etl::unexpected(Error::INVALID_STATE);
+        }
+
+        if (singleShot()) {
+            if (auto result = changeOperatingMode(config.operatingMode); not result.has_value()) {
+                return etl::unexpected(result.error());
+            }
+        }
+
+        if (awaitingConversion) {
+            if (singleShot()) {
+                if (auto result = waitForConversion(); not result.has_value()) {
+                    return etl::unexpected(result.error());
                 }
-
-                if (maskeValue.value() & to_underlying(MaskEnableMasks::CVRF)) { break; }
+            } else {
+                const uint32_t maxCycleUs = conversionTimeUs() * MaxConversionTimePercent / 100;
+                vTaskDelay(ticksFromUs(maxCycleUs * averagingArray[to_underlying(config.averagingMode)]) + 1);
             }
+            awaitingConversion = false;
         }
 
         VoltageMeasurement shuntMeasurement{etl::nullopt, etl::nullopt, etl::nullopt};
@@ -130,7 +176,8 @@ namespace INA3221 {
                 }
 
                 shuntMeasurement[channel] = dummy.value();
-                currentMeasurement[channel] = shuntMeasurement[channel].value() * ShuntConductance;
+                currentMeasurement[channel] = static_cast<int32_t>(
+                        static_cast<int64_t>(shuntMeasurement[channel].value()) * MicroOhmPerOhm / config.shuntResistance);
             }
         }
 
@@ -144,7 +191,9 @@ namespace INA3221 {
                 }
 
                 busMeasurement[channel] = dummy.value();
-                powerMeasurement[channel] = 1e-9 * busMeasurement[channel].value() * currentMeasurement[channel].value();
+                if (currentMeasurement[channel].has_value()) {
+                    powerMeasurement[channel] = 1e-9 * busMeasurement[channel].value() * currentMeasurement[channel].value();
+                }
             }
         }
 
@@ -152,6 +201,10 @@ namespace INA3221 {
     }
 
     etl::expected<int32_t, Error> INA3221::getShuntVoltage(uint8_t channel) {
+        if (channel > 2) {
+            return etl::unexpected(Error::INVALID_CHANNEL);
+        }
+
         auto registerAddress = static_cast<Register>(to_underlying(Register::CH1SV) + channel * 2);
 
         auto registerValue = i2cRead(registerAddress);
@@ -167,6 +220,10 @@ namespace INA3221 {
     }
 
     etl::expected<int32_t, Error> INA3221::getBusVoltage(uint8_t channel) {
+        if (channel > 2) {
+            return etl::unexpected(Error::INVALID_CHANNEL);
+        }
+
         auto registerAddress = static_cast<Register>(to_underlying(Register::CH1BV) + channel * 2);
 
         auto registerValue = i2cRead(registerAddress);
@@ -190,54 +247,57 @@ namespace INA3221 {
     }
 
     etl::expected<void, Error> INA3221::setup() {
-        uint16_t mode = (config.enableChannel[0] << 14) | (config.enableChannel[1] << 13) | (config.enableChannel[2] << 12) |
-                        (to_underlying(config.averagingMode) << 9) | (to_underlying(config.busVoltageTime) << 6) |
-                        (to_underlying(config.shuntVoltageTime) << 3) | (to_underlying(config.operatingMode));
+        configured = false;
 
-        auto error = i2cWrite(Register::CONFG, mode);
+        if (config.shuntResistance < MinShuntResistance || config.shuntVoltageSumLimit < 0 || config.powerValidUpper < 0 ||
+            config.powerValidLower < 0) {
+            return etl::unexpected(Error::CONFIG_OUT_OF_RANGE);
+        }
+
+        const etl::array<etl::pair<Register, etl::expected<uint16_t, Error>>, 9> limits{{
+                {Register::CH1CA, voltageConversion(config.threshold1.first, ShuntVoltBase, 3)},
+                {Register::CH1WA, voltageConversion(config.threshold1.second, ShuntVoltBase, 3)},
+                {Register::CH2CA, voltageConversion(config.threshold2.first, ShuntVoltBase, 3)},
+                {Register::CH2WA, voltageConversion(config.threshold2.second, ShuntVoltBase, 3)},
+                {Register::CH3CA, voltageConversion(config.threshold3.first, ShuntVoltBase, 3)},
+                {Register::CH3WA, voltageConversion(config.threshold3.second, ShuntVoltBase, 3)},
+                {Register::SHVLL, voltageConversion(config.shuntVoltageSumLimit, ShuntVoltBase, 1)},
+                {Register::PWRVU, voltageConversion(config.powerValidUpper, BusVoltBase, 3)},
+                {Register::PWRVL, voltageConversion(config.powerValidLower, BusVoltBase, 3)},
+        }};
+
+        for (const auto& limit : limits) {
+            if (not limit.second.has_value()) {
+                return etl::unexpected(limit.second.error());
+            }
+        }
+
+        auto error = i2cWrite(Register::CONFG, configurationWord(config.operatingMode));
         if (not error.has_value()) { return error; }
 
-        auto [criticalThreshold1, warningThreshold1] = config.threshold1;
-
-        error = i2cWrite(Register::CH1CA, voltageConversion(criticalThreshold1, ShuntVoltBase, 3));
-        if (not error.has_value()) { return error; }
-
-        error = i2cWrite(Register::CH1WA, voltageConversion(warningThreshold1, ShuntVoltBase, 3));
-
-        auto [criticalThreshold2, warningThreshold2] = config.threshold2;
-
-        error = i2cWrite(Register::CH2CA, voltageConversion(criticalThreshold2, ShuntVoltBase, 3));
-        if (not error.has_value()) { return error; }
-
-        error = i2cWrite(Register::CH2WA, voltageConversion(warningThreshold2, ShuntVoltBase, 3));
-        if (not error.has_value()) { return error; }
-
-        auto [criticalThreshold3, warningThreshold3] = config.threshold3;
-
-        error = i2cWrite(Register::CH3CA, voltageConversion(criticalThreshold3, ShuntVoltBase, 3));
-        if (not error.has_value()) { return error; }
-
-        error = i2cWrite(Register::CH3WA, voltageConversion(warningThreshold3, ShuntVoltBase, 3));
-        if (not error.has_value()) { return error; }
-
-        error = i2cWrite(Register::SHVLL, voltageConversion(config.shuntVoltageSumLimit, ShuntVoltBase, 1));
-        if (not error.has_value()) { return error; }
-
-        error = i2cWrite(Register::PWRVU, voltageConversion(config.powerValidUpper, BusVoltBase, 1));
-        if (not error.has_value()) { return error; }
-
-        error = i2cWrite(Register::PWRVL, voltageConversion(config.powerValidLower, BusVoltBase, 1));
-        if (not error.has_value()) { return error; }
+        for (const auto& [registerAddress, value] : limits) {
+            error = i2cWrite(registerAddress, value.value());
+            if (not error.has_value()) { return error; }
+        }
 
         error = i2cWrite(Register::MASKE,
                          (config.summationChannelControl[0] << 14) | (config.summationChannelControl[1] << 13)
                          | (config.summationChannelControl[2] << 12) | (config.enableWarnings << 11) |
                          (config.enableCritical << 10));
+        if (not error.has_value()) { return error; }
 
-        return error;
+        configured = true;
+        awaitingConversion = true;
+        return {};
     }
 
     etl::expected<void, Error> INA3221::chipReset() {
-        return i2cWrite(Register::CONFG, 0xF000);
+        configured = false;
+
+        if (auto result = i2cWrite(Register::CONFG, 0xF000); not result.has_value()) {
+            return result;
+        }
+
+        return setup();
     }
 }
