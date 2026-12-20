@@ -34,10 +34,20 @@ namespace INA3221 {
             return etl::unexpected(Error::I2C_FAILURE);
         }
 
-        if (address == Register::MASKE) {
-            latchedAlertFlags |= result.value() & AlertFlagsMask;
-        }
         return result.value();
+    }
+
+    etl::expected<uint16_t, Error> INA3221::readMaskEnable() {
+        auto maskEnable = i2cRead(Register::MASKE);
+        if (not maskEnable.has_value()) {
+            return etl::unexpected(maskEnable.error());
+        }
+
+        latchedAlertFlags |= maskEnable.value() & AlertFlagsMask;
+        if ((maskEnable.value() & MaskEnableSettingsMask) != maskEnableWord()) {
+            configured = false;
+        }
+        return maskEnable.value();
     }
 
     etl::expected<uint16_t, Error> INA3221::getConfigRegister() {
@@ -45,7 +55,7 @@ namespace INA3221 {
     }
 
     etl::expected<uint16_t, Error> INA3221::getAlertFlags() {
-        if (auto result = i2cRead(Register::MASKE); not result.has_value()) {
+        if (auto result = readMaskEnable(); not result.has_value()) {
             return etl::unexpected(result.error());
         }
 
@@ -67,20 +77,40 @@ namespace INA3221 {
                 (config.summationChannelControl[2] << 12) | (config.enableWarnings << 11) | (config.enableCritical << 10));
     }
 
+    etl::array<etl::pair<Register, etl::expected<uint16_t, Error>>, 9> INA3221::limitRegisters() const {
+        return {{
+                {Register::CH1CA, voltageConversion(config.threshold1.first, ShuntVoltBase, 3)},
+                {Register::CH1WA, voltageConversion(config.threshold1.second, ShuntVoltBase, 3)},
+                {Register::CH2CA, voltageConversion(config.threshold2.first, ShuntVoltBase, 3)},
+                {Register::CH2WA, voltageConversion(config.threshold2.second, ShuntVoltBase, 3)},
+                {Register::CH3CA, voltageConversion(config.threshold3.first, ShuntVoltBase, 3)},
+                {Register::CH3WA, voltageConversion(config.threshold3.second, ShuntVoltBase, 3)},
+                {Register::SHVLL, voltageConversion(config.shuntVoltageSumLimit, ShuntVoltBase, 1)},
+                {Register::PWRVU, voltageConversion(config.powerValidUpper, BusVoltBase, 3)},
+                {Register::PWRVL, voltageConversion(config.powerValidLower, BusVoltBase, 3)},
+        }};
+    }
+
     etl::expected<void, Error> INA3221::checkForReset() {
         auto configuration = i2cRead(Register::CONFG);
         if (not configuration.has_value()) {
             return etl::unexpected(configuration.error());
         }
-        auto maskEnable = i2cRead(Register::MASKE);
-        if (not maskEnable.has_value()) {
-            return etl::unexpected(maskEnable.error());
+        const uint16_t settingsMask = singleShot() ? SingleShotSettingsMask : ConfigurationSettingsMask;
+        if ((configuration.value() & settingsMask) != (configurationWord(config.operatingMode) & settingsMask)) {
+            configured = false;
+            return {};
         }
 
-        if ((configuration.value() & ConfigurationSettingsMask) !=
-            (configurationWord(config.operatingMode) & ConfigurationSettingsMask) or
-            (maskEnable.value() & MaskEnableSettingsMask) != maskEnableWord()) {
-            configured = false;
+        for (const auto& [registerAddress, value] : limitRegisters()) {
+            auto current = i2cRead(registerAddress);
+            if (not current.has_value()) {
+                return etl::unexpected(current.error());
+            }
+            if (current.value() != value.value()) {
+                configured = false;
+                return {};
+            }
         }
         return {};
     }
@@ -146,7 +176,7 @@ namespace INA3221 {
         vTaskDelay(cycleTicks);
 
         while (true) {
-            auto maskEnable = i2cRead(Register::MASKE);
+            auto maskEnable = readMaskEnable();
             if (not maskEnable.has_value()) {
                 return etl::unexpected(maskEnable.error());
             }
@@ -187,6 +217,9 @@ namespace INA3221 {
             if (singleShot()) {
                 if (auto result = waitForConversion(); not result.has_value()) {
                     return etl::unexpected(result.error());
+                }
+                if (not configured) {
+                    return etl::unexpected(Error::DEVICE_RESET);
                 }
             } else {
                 const uint32_t maxCycleUs = conversionTimeUs() * MaxConversionTimePercent / 100;
@@ -288,17 +321,7 @@ namespace INA3221 {
             return etl::unexpected(Error::CONFIG_OUT_OF_RANGE);
         }
 
-        const etl::array<etl::pair<Register, etl::expected<uint16_t, Error>>, 9> limits{{
-                {Register::CH1CA, voltageConversion(config.threshold1.first, ShuntVoltBase, 3)},
-                {Register::CH1WA, voltageConversion(config.threshold1.second, ShuntVoltBase, 3)},
-                {Register::CH2CA, voltageConversion(config.threshold2.first, ShuntVoltBase, 3)},
-                {Register::CH2WA, voltageConversion(config.threshold2.second, ShuntVoltBase, 3)},
-                {Register::CH3CA, voltageConversion(config.threshold3.first, ShuntVoltBase, 3)},
-                {Register::CH3WA, voltageConversion(config.threshold3.second, ShuntVoltBase, 3)},
-                {Register::SHVLL, voltageConversion(config.shuntVoltageSumLimit, ShuntVoltBase, 1)},
-                {Register::PWRVU, voltageConversion(config.powerValidUpper, BusVoltBase, 3)},
-                {Register::PWRVL, voltageConversion(config.powerValidLower, BusVoltBase, 3)},
-        }};
+        const auto limits = limitRegisters();
 
         for (const auto& limit : limits) {
             if (not limit.second.has_value()) {

@@ -107,6 +107,8 @@ namespace INA3221 {
         CONFIG_OUT_OF_RANGE,
         /** The channel number is above 2 */
         INVALID_CHANNEL,
+        /** The device reset during a single-shot measurement. The next measurement runs setup() again. */
+        DEVICE_RESET,
     };
 
     /// The number of voltage samples that are averaged together
@@ -212,10 +214,16 @@ namespace INA3221 {
         /// Determines which shunt voltage measurement channels are enabled to fill the Shunt-Voltage Sum register
         etl::array<bool, 3> summationChannelControl{true, true, true};
 
-        /** Latches the Warning alert pin (WEN) */
+        /**
+         * Latches the Warning alert pin (WEN) until the next read of the Mask/Enable register. getAlertFlags() and
+         * single-shot measurements read that register.
+         */
         bool enableWarnings = true;
 
-        /** Latches the Critical alert pin (CEN) */
+        /**
+         * Latches the Critical alert pin (CEN) until the next read of the Mask/Enable register. getAlertFlags() and
+         * single-shot measurements read that register.
+         */
         bool enableCritical = true;
 
         /// Determines which of the 3 channels are enabled
@@ -280,6 +288,10 @@ namespace INA3221 {
         uint32_t shuntResistance = 10000;
     };
 
+    /**
+     * Driver of one INA3221. Keep one object per device and call it through a reference. A copy loses the alert flags
+     * and the setup state.
+     */
     class INA3221 {
     public:
         /**
@@ -331,9 +343,10 @@ namespace INA3221 {
         /**
          * Get Bus and Shunt voltage measurement in uV, Current measurement in uA, and Power in mW of all channels
          *
-         * @note Each call compares the configuration and Mask/Enable registers with the config. A difference means that
-         *       the device has reset, for example after a brown-out, and the call runs setup() again. A reset is
-         *       visible only if the config differs from the power-on values of those registers.
+         * @note Each call compares the configuration and limit registers with the config. A difference shows a device
+         *       reset or a changed register. The call then runs setup() again. A read of the Mask/Enable register
+         *       releases latched alert pins. getAlertFlags() and single-shot measurements read it anyway. Those reads
+         *       also compare its settings with the config.
          * @note In a single-shot mode, this triggers a conversion and waits for the conversion-ready flag. In a
          *       continuous mode, the first call after a configuration write waits for AVG full cycles.
          * @note Section 7.4.1 of SBOS576C describes averaging as a running filter. Each conversion moves the averaged
@@ -343,7 +356,8 @@ namespace INA3221 {
          *
          * @return Shunt voltages, bus voltages, currents and powers of the enabled channels, in this order. Current
          *         needs shunt measurements. Power needs shunt and bus measurements. In a power-down mode, the result is
-         *         INVALID_STATE. If setup() has not completed, this calls it first and returns its error.
+         *         INVALID_STATE. If setup() has not completed, this calls it first and returns its error. A reset
+         *         that the single-shot wait finds returns DEVICE_RESET.
          */
         etl::expected<ChannelMeasurement, Error> getMeasurement();
 
@@ -436,9 +450,14 @@ namespace INA3221 {
         static constexpr uint16_t AlertFlagsMask = 0x03F8;
 
         /**
-         * Configuration register bits that setup() writes, without RST and MODE
+         * Configuration register bits that setup() writes, without RST
          */
-        static constexpr uint16_t ConfigurationSettingsMask = 0x7FF8;
+        static constexpr uint16_t ConfigurationSettingsMask = 0x7FFF;
+
+        /**
+         * Configuration register bits without RST and MODE. In a single-shot mode, every measurement writes MODE again.
+         */
+        static constexpr uint16_t SingleShotSettingsMask = 0x7FF8;
 
         /**
          * Mask/Enable bits that setup() writes: SCC1-3, WEN and CEN
@@ -463,6 +482,14 @@ namespace INA3221 {
         etl::expected<uint16_t, Error> i2cRead(Register address);
 
         /**
+         * Reads the Mask/Enable register. The read clears the alert flags in the device. This function keeps them for
+         * getAlertFlags(). A difference between the settings bits and the config clears the configured flag.
+         *
+         * @return The register value, or the I2C error
+         */
+        etl::expected<uint16_t, Error> readMaskEnable();
+
+        /**
          * Builds the configuration register value from the config
          *
          * @param operatingMode Value for the MODE field
@@ -476,7 +503,14 @@ namespace INA3221 {
         uint16_t maskEnableWord() const;
 
         /**
-         * Compares the configuration and Mask/Enable registers with the config. A difference clears the configured flag.
+         * @return The alert, summation and power-valid limit registers with their values from the config, or the range
+         *         error of each value
+         */
+        etl::array<etl::pair<Register, etl::expected<uint16_t, Error>>, 9> limitRegisters() const;
+
+        /**
+         * Compares the configuration and limit registers with the config. In a single-shot mode, the comparison leaves
+         * out MODE. A difference clears the configured flag.
          *
          * @return The I2C error
          */
