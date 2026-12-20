@@ -107,7 +107,10 @@ namespace TMP117 {
         I2CFailure,
         /** A one-shot conversion or the EEPROM load at power-up took longer than its timeout */
         Timeout,
-        /** The temperature register holds its reset value, before the first conversion ends */
+        /**
+         * No conversion with the configured settings has ended. The temperature register holds its reset value, or
+         * the driver has just restored the configuration of a reset device.
+         */
         NoDataReady,
         InvalidCalibrationOffset,
         InvalidHighLimit,
@@ -142,6 +145,10 @@ namespace TMP117 {
         bool low;
     };
 
+    /**
+     * Driver of one TMP117. Keep one object per device and call it through a reference. A copy loses the alert flags
+     * and the state of a failed configuration write.
+     */
     class TMP117 {
     public:
         /**
@@ -162,8 +169,17 @@ namespace TMP117 {
          * @note In the OneShot and ShutDown modes, this starts a one-shot conversion and waits for the result.
          * @note Outside the continuous modes, this reads the configuration register. getAlertFlags() keeps the alert
          *       flags that this read clears.
+         * @note Each call reads the temperature first. It then compares the offset and limit registers with the
+         *       config. A difference shows a device reset or a changed register. The call then resets the device,
+         *       writes the configuration again and returns NoDataReady. The reset sets the temperature register to
+         *       its reset value. No reading from the power-on settings remains. A failed configuration write makes
+         *       the next call write the stored configuration again. That call returns NoDataReady.
+         * @note The comparison leaves out the configuration register, because in alert mode a read of it deasserts
+         *       the ALERT pin. A reset stays hidden if the offset and both limits match their power-on values from
+         *       the EEPROM. A reset during a one-shot conversion can make the call return Timeout.
          *
-         * @return The temperature in Celsius, or NoDataReady before the first conversion ends
+         * @return The temperature in Celsius, or NoDataReady before the first conversion with the configured
+         *         settings ends
          */
         [[nodiscard]] etl::expected<float, Error> getTemperature() const;
 
@@ -173,7 +189,10 @@ namespace TMP117 {
          *
          * @param newConfig Settings to write
          *
-         * @note After an I2C error, the device can hold part of the new settings. The driver keeps the old ones.
+         * @note In continuous mode, the next reading can come from the old settings. The temperature register
+         *       keeps the last result until a conversion with the new settings ends.
+         * @note An I2C error leaves the old settings in the driver. The next getTemperature() or getAlertFlags()
+         *       call writes them again.
          *
          * @return An error for an offset or limit outside [-256, 256), or for a failed write
          */
@@ -185,6 +204,7 @@ namespace TMP117 {
          * @note In alert mode, every read of the configuration register clears the flags (SNOSD82D Table 7-6). The
          *       driver keeps the flags that its own reads see until this call. In therm mode, HIGH_Alert follows the
          *       temperature and LOW_Alert stays clear.
+         * @note A failed configuration write makes this call write the stored configuration first.
          *
          * @return The flags set since the last call, or an error
          */
@@ -224,16 +244,44 @@ namespace TMP117 {
 
         static constexpr uint16_t EEPROMTimeoutMs = 100;
 
+        /**
+         * Wait for a soft reset in ms. The reset takes 2 ms (SNOSD82D Table 7-6). The wait adds margin for the early
+         * return of vTaskDelay() and for the reset itself.
+         */
+        static constexpr uint16_t SoftResetTimeMs = 5;
+
         static constexpr uint16_t HighAlertFlag = 0x8000;
         static constexpr uint16_t LowAlertFlag = 0x4000;
         static constexpr uint16_t DataReadyFlag = 0x2000;
         static constexpr uint16_t EEPROMBusyFlag = 0x4000;
+
+        /**
+         * EEPROM_Busy bit of the configuration register. EEPROMBusyFlag is the same flag in the EEPROM unlock
+         * register.
+         */
+        static constexpr uint16_t ConfigurationEEPROMBusyFlag = 0x1000;
+
+        /**
+         * Soft_Reset bit of the configuration register. A soft reset loads the EEPROM and leaves the EEPROM content
+         * unchanged.
+         */
+        static constexpr uint16_t SoftResetBit = 0x0002;
+
         static constexpr uint8_t ConversionModeShift = 10;
         static constexpr uint8_t ConversionCycleShift = 7;
         static constexpr uint8_t AveragingShift = 5;
         static constexpr uint8_t ThermalAlertShift = 4;
         static constexpr uint8_t AlertPolarityShift = 3;
         static constexpr uint8_t DRAlertShift = 2;
+
+        /**
+         * Offset or limit register with its value from the settings and its range error
+         */
+        struct TemperatureRegister {
+            RegisterAddress address;
+            etl::optional<uint16_t> value;
+            Error rangeError;
+        };
 
         I2C_HandleTypeDef* hi2c;
         Config config;
@@ -244,6 +292,12 @@ namespace TMP117 {
          */
         mutable uint16_t latchedAlertFlags = 0;
 
+        /**
+         * true after a failed configuration write. getTemperature() and getAlertFlags() then write the stored
+         * configuration again.
+         */
+        mutable bool configurationPending = false;
+
         TMP117(I2C_HandleTypeDef* hi2c, const Config &config, const I2CAddress address) :
                 hi2c(hi2c), config(config), i2cSlaveAddress(address) {}
 
@@ -252,9 +306,45 @@ namespace TMP117 {
          *
          * @param newConfig Settings to write
          *
+         * @note A failed write sets configurationPending. The device keeps converting with the settings it holds.
+         *
          * @return An error for an offset or limit outside [-256, 256), or for a failed write
          */
         [[nodiscard]] etl::expected<void, Error> writeConfiguration(const Config &newConfig) const;
+
+        /**
+         * Compares the offset and limit registers with the config. A difference makes it call
+         * restoreConfiguration().
+         *
+         * @return Whether the function restored the configuration, or an error for a failed transfer or a slow
+         *         EEPROM load
+         */
+        [[nodiscard]] etl::expected<bool, Error> restoreAfterReset() const;
+
+        /**
+         * Reads the configuration register to keep the alert flags for getAlertFlags(). It then resets the device
+         * and writes the stored configuration. The reset sets the temperature register to its reset value. A
+         * shutdown write aborts the conversion that the EEPROM settings start (SNOSD82D 7.4.2).
+         *
+         * @note A failed write sets configurationPending.
+         *
+         * @return An error for a failed transfer, or Timeout if the EEPROM load takes too long
+         */
+        [[nodiscard]] etl::expected<void, Error> restoreConfiguration() const;
+
+        /**
+         * Writes the stored configuration again if configurationPending is set
+         *
+         * @return Whether it wrote the configuration, or an error for a failed write
+         */
+        [[nodiscard]] etl::expected<bool, Error> writePendingConfiguration() const;
+
+        /**
+         * @param settings Settings with the offset and the alert limits in Celsius
+         *
+         * @return The offset, high limit and low limit registers with their values from the settings
+         */
+        [[nodiscard]] static etl::array<TemperatureRegister, 3> temperatureRegisters(const Config &settings);
 
         /**
          * Builds the configuration register value from the given settings and conversion mode
@@ -272,8 +362,12 @@ namespace TMP117 {
          *
          * @note A write does not clear Data_Ready. This function reads the configuration register first to clear a
          *       flag left by an earlier conversion.
+         * @note If that read shows EEPROM_Busy, the device has reset. The function waits for the EEPROM load and
+         *       calls restoreConfiguration() before the trigger. The device ignores configuration writes during the
+         *       load (SNOSD82D 7.5.1.1). A second read then clears Data_Ready.
          *
-         * @return Timeout if the flag stays clear for longer than the maximum conversion time
+         * @return Timeout if the EEPROM load takes too long, or if the flag stays clear for longer than the maximum
+         *         conversion time
          */
         [[nodiscard]] etl::expected<void, Error> runOneShotConversion() const;
 
@@ -297,6 +391,14 @@ namespace TMP117 {
          * @return Possible raised error
          */
         [[nodiscard]] etl::expected<void, Error> waitForEEPROM() const;
+
+        /**
+         * Sets the Soft_Reset bit and waits for the EEPROM load. The temperature register then holds its reset
+         * value.
+         *
+         * @return An error for a failed transfer, or Timeout if the EEPROM load takes too long
+         */
+        [[nodiscard]] etl::expected<void, Error> softReset() const;
 
         /**
          * Reads a register with I2C. A read of the configuration register adds its alert flags to latchedAlertFlags.
