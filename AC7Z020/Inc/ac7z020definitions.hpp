@@ -2,17 +2,19 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <etl/array.h>
+#include <etl/span.h>
 
 namespace AC7Z020 {
 
     enum class Error : uint8_t {
-        NOT_INITIALIZED,                  /* initialize() was not called */
+        NOT_INITIALIZED,                  /* Initialize() was not called */
         INVALID_ARGUMENT,
-		INVALID_BUFFER_SIZE,
+        INVALID_BUFFER_SIZE,
         INVALID_REQUEST,
         INVALID_RESPONSE,
         INVALID_REQUEST_OR_RESPONSE,
+        OVERFLOW_TX_BUFFER,
+        OVERFLOW_RX_BUFFER,
         CRC_CALCULATION_FAILED,
         SPI_TRANSFER_FAILED_DMA,
         SPI_TRANSFER_FAILED_POLLING,      /* HAL returned an error */
@@ -23,7 +25,9 @@ namespace AC7Z020 {
         FPGA_INVALID_CRC,                 /* the FPGA says our request CRC was wrong */
         FPGA_INVALID_REQUEST,             /* the FPGA does not know this request code */
         RESPONSE_CRC_MISMATCH,            /* our check of the FPGA's response failed */
-        FPGA_WRONG_ERRORCODE,             /* the FPGA answered with a non-zero error code */
+        FPGA_WRONG_ERRORCODE,             /* unrecognized FPGA status */
+        FPGA_NOT_IN_VALID_MODE,
+        FPGA_OPERATIONAL_MODE_TRANSITION_FAILED,
     };
 
     enum class RequestCode : uint8_t {
@@ -48,31 +52,27 @@ namespace AC7Z020 {
         SWITCH_OPERATING_MODE = 0x13,
     };
 
-    enum class InterruptStatus  : uint8_t {
-        NONE = 0x5A,
-        RECEIVED_UHF_RX_CODEWORD_PREAMBLE = 0xC3,
-        RECEIVED_UHF_RX_FRAME = 0x8B,
+    /** Pairwise distances of 10, 11 and 11 maximize the minimum for three 16-bit codes. */
+    enum class InterruptMagic : uint16_t {
+        NONE = 0x0000,
+        RECEIVED_UHF_RX_CODEWORD_PREAMBLE = 0x03FF,
+        RECEIVED_UHF_RX_FRAME = 0xFC1F,
     };
 
     enum class ResponseCodes : uint8_t {
         OK = 0x00,
-        InvalidCrcMarker = 0xE1,
-        InvalidRequestMarker = 0xE2,
+        NOT_IN_VALID_MODE = 0x01,
+        OPERATIONAL_MODE_TRANSITION_FAILED = 0x02,
+        INVALID_CRC_MARKER = 0xE1,
+        INVALID_REQUEST_MARKER = 0xE2,
     };
 
-    /* The max hamming distance of 3 uint8_t numbers */
-    enum class InterruptMagic : uint8_t {
-        NONE = 0x00, /* 00000000 */
-        RECEIVED_UHF_RX_CODEWORD_PREAMBLE = 0x0F /* 00001111 */,
-        RECEIVED_UHF_RX_FRAME = 0xF0 /* 11110000 */,
+    enum class BootOption : uint8_t {
+        JTAG,
+        NAND,
+        QSPI,
+        EMMC
     };
-
-	enum class BootOption : uint8_t {
-	    JTAG,
-	    NAND,
-	    QSPI,
-	    EMMC
-	};
 
     /* ------------------------------------------------------------------
      * Transaction format
@@ -80,10 +80,19 @@ namespace AC7Z020 {
      */
     inline constexpr uint8_t RequestCodeLength = 1;
     inline constexpr uint16_t CrcLength = 4;
-    inline constexpr uint16_t HeaderPhaseLength = 4;   /* The bytes are for code,magic, Frame Length MSB, LSB */
+    inline constexpr uint16_t HeaderPhaseLength = 4;   /* Little-endian interrupt status and frame length */
     inline constexpr uint16_t ProcessingDelayBytes = 2;   // TODO: measure on the EQM
     inline constexpr uint16_t ErrorCodeLength = 1;
     inline constexpr uint16_t DmaThresholdBytes = 32;  /* below this polling is faster than DMA */
+
+    /** Raw RX views pending the FPGA parameter layouts. */
+    struct HousekeepingParameters {
+        etl::span<const uint8_t> raw;
+    };
+
+    struct AllParameters {
+        etl::span<const uint8_t> raw;
+    };
 
     struct RequestInfo {
         RequestCode code;
@@ -98,15 +107,16 @@ namespace AC7Z020 {
      *------------------------------------------------------------------
      */
 
-    inline constexpr uint16_t MaxRequest = 1000; // TODO: confirm
-    inline constexpr uint16_t MaxResponse = 1000; // TODO: confirm
-    inline constexpr uint16_t MaxUhfRxFrameLength = 256;
+    inline constexpr uint16_t MaxRequest = 1024; // TODO: confirm
+    inline constexpr uint16_t MaxResponse = 1024; // TODO: confirm
+    inline constexpr uint16_t MaxTxFrameLength = 256;
+    inline constexpr uint16_t MaxRxFrameLength = 256;
 
     enum class RequestPayloadLength : uint16_t {
         NOP = 0,
-        STRING_LOOPBACK = 0, // TODO: confirm
-        SEND_UHF_TX_FRAME = 256,
-        SEND_SBAND_TX_FRAME = 256,
+        STRING_LOOPBACK = 20,
+        SEND_UHF_TX_FRAME = MaxTxFrameLength,
+        SEND_SBAND_TX_FRAME = MaxTxFrameLength,
         GET_UHF_RX_FRAME = 0,
         GET_TOTAL_UHF_TX_CODEWORDS_TRANSMITTED = 0,
         GET_TOTAL_SBAND_TX_CODEWORDS_TRANSMITTED = 0,
@@ -121,28 +131,28 @@ namespace AC7Z020 {
         RESET_SBAND_TX_CHAIN = 0,
         RESET_UHF_RX_CHAIN = 0,
         RESET_PL = 0,
-        SWITCH_OPERATING_MODE = 0, // TODO: confirm
+        SWITCH_OPERATING_MODE = 1,
     };
 
     enum class ResponsePayloadLength : uint16_t {
         NOP = 0,
-        STRING_LOOPBACK = 0, // TODO: confirm
+        STRING_LOOPBACK = 20,
         SEND_UHF_TX_FRAME = 0,
         SEND_SBAND_TX_FRAME = 0,
-        GET_UHF_RX_FRAME = 0, // TODO: confirm
-        GET_TOTAL_UHF_TX_CODEWORDS_TRANSMITTED = 0, // TODO: confirm
-        GET_TOTAL_SBAND_TX_CODEWORDS_TRANSMITTED = 0, // TODO: confirm
-        GET_TOTAL_UHF_RX_PREAMBLES_DETECTED = 0, // TODO: confirm
-        GET_TOTAL_UHF_RX_CODEWORDS_DETECTED = 0, // TODO: confirm
-        GET_TOTAL_VALID_UHF_RX_CODEWORDS = 0, // TODO: confirm
-        GET_PL_TEMPERATURE = 0, // TODO: confirm
-        GET_OPERATING_MODE = 0, // TODO: confirm
-        GET_HOUSEKEEPING_PARAMETERS = 0, // TODO: confirm
-        GET_ALL_PARAMETERS = 0, // TODO: confirm
-        RESET_UHF_TX_CHAIN = 0, // TODO: confirm
-        RESET_SBAND_TX_CHAIN = 0, // TODO: confirm
-        RESET_UHF_RX_CHAIN = 0, // TODO: confirm
-        RESET_PL = 0, // TODO: confirm
+        GET_UHF_RX_FRAME = 0, /* Length comes from the RX header */
+        GET_TOTAL_UHF_TX_CODEWORDS_TRANSMITTED = 2,
+        GET_TOTAL_SBAND_TX_CODEWORDS_TRANSMITTED = 2,
+        GET_TOTAL_UHF_RX_PREAMBLES_DETECTED = 2,
+        GET_TOTAL_UHF_RX_CODEWORDS_DETECTED = 2,
+        GET_TOTAL_VALID_UHF_RX_CODEWORDS = 2,
+        GET_PL_TEMPERATURE = 2,
+        GET_OPERATING_MODE = 1,
+        GET_HOUSEKEEPING_PARAMETERS = 0, /* Pending FPGA layout */
+        GET_ALL_PARAMETERS = 0,
+        RESET_UHF_TX_CHAIN = 0,
+        RESET_SBAND_TX_CHAIN = 0,
+        RESET_UHF_RX_CHAIN = 0,
+        RESET_PL = 0,
         SWITCH_OPERATING_MODE = 0,
     };
 
