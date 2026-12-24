@@ -116,7 +116,7 @@ namespace INA3221 {
     }
 
     etl::expected<void, Error> INA3221::changeOperatingMode(OperatingMode operatingMode) {
-        if (auto err = i2cWrite(Register::CONFG, configurationWord(operatingMode)); !err.has_value()) {
+        if (auto err = i2cWrite(Register::CONFG, configurationWord(operatingMode)); not err.has_value()) {
             return err;
         }
 
