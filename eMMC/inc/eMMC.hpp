@@ -3,6 +3,7 @@
 #include "stm32h7xx_hal.h"
 #include "FreeRTOS.h"
 #include "semphr.h"
+#include "etl/array.h"
 #include "etl/expected.h"
 #include "event_groups.h"
 
